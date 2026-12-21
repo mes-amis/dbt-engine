@@ -11,6 +11,7 @@ use dbt_clap_core::commands::CoreCommand;
 use dbt_common::FsResult;
 use dbt_common::cancellation::CancellationReport;
 use dbt_common::io_args::SystemArgs;
+use dbt_common::tracing::dbt_emit::emit_debug_log_message;
 use dbt_common::{
     constants::{ERROR, PANIC},
     pretty_string::{GREEN, RED},
@@ -21,7 +22,7 @@ use dbt_features::feature_stack::FeatureStack;
 use crate::ctrl_c::run_future_with_ctrlc_support;
 
 use crate::dbt_lib::execute_fs_and_shutdown;
-use crate::vars::{apply_color_env_overrides, apply_engine_env_var_aliases};
+use crate::vars::{NO_DOTENV_ENV, apply_color_env_overrides, apply_engine_env_var_aliases};
 
 const FS_DEFAULT_STACK_SIZE: usize = 8 * 1024 * 1024;
 
@@ -48,6 +49,12 @@ fn on_tokio_thread_stop() {
     DBT_RT_GUARD.set(None);
 }
 
+/// Whether a value of [`NO_DOTENV_ENV`] asks to skip loading `.env`. A value that is not a
+/// boolean counts as unset, since nothing can report an error this early.
+fn dotenv_disabled(value: Option<&str>) -> bool {
+    value.and_then(dbt_flags::parse_bool).unwrap_or(false)
+}
+
 /// Load environment variables from .env file in the current working directory.
 ///
 /// Does not override existing env vars.
@@ -55,6 +62,9 @@ fn on_tokio_thread_stop() {
 /// SAFETY: This modifies the process environment. Must be called before spawning
 /// any threads and before CLI parsing.
 fn maybe_load_dotenv() {
+    if dotenv_disabled(std::env::var(NO_DOTENV_ENV).ok().as_deref()) {
+        return;
+    }
     if let Ok(cwd) = std::env::current_dir() {
         let env_path = cwd.join(".env");
         if env_path.is_file() {
@@ -225,6 +235,7 @@ pub fn run_cli_with_code(cli: Box<Cli>, arg: SystemArgs, feature_stack: Arc<Feat
     let _ = std::panic::take_hook();
 
     let cancelled = matches!(result, Ok(Some(_)));
+    let mut drained = true;
     if cancelled {
         // After a Ctrl+C (or process cancellation request in some other way),
         // the process may behave weirdly (e.g. some threads deadlocked), so we
@@ -236,8 +247,13 @@ pub fn run_cli_with_code(cli: Box<Cli>, arg: SystemArgs, feature_stack: Arc<Feat
         // Tokio goes first so no async task is left to submit work to the pool.
         // The pool's workers close their connections as they stop, so shut it
         // down before telemetry to record those close events.
-        drop(tokio_rt);
-        drop(dbt_rt);
+        tokio_rt.shutdown_timeout(TOKIO_SHUTDOWN_TIMEOUT);
+        drained = dbt_rt.shutdown_timeout(DBT_RUNTIME_SHUTDOWN_TIMEOUT);
+        if !drained {
+            emit_debug_log_message(format!(
+                "dbt runtime threads still running after {DBT_RUNTIME_SHUTDOWN_TIMEOUT:?}; not waiting for them"
+            ));
+        }
     }
 
     // Shut down telemetry file writers (fast: ~300µs, must happen before exit).
@@ -251,17 +267,24 @@ pub fn run_cli_with_code(cli: Box<Cli>, arg: SystemArgs, feature_stack: Arc<Feat
     // Handle regular execution
     match result {
         Ok(cancellation_report) => {
-            if let Some(_report) = cancellation_report {
+            if let Some(report) = cancellation_report {
                 // TODO(felipecrv): move the Vortex shutdown logging here so we can
                 // also log the cancellation report.
 
-                // TODO(felipecrv): Use the UNIX convention of returning: 128 + signal.
-                // SIGINIT is 2, so we should return 130.
-                let exit_code = 1;
+                // Fail-fast stops the run because a node failed, so it exits 1 like
+                // any failed run. Ctrl+C follows the UNIX convention of 128 + signal:
+                // SIGINT is 2, so 130. Not 2, which means a panic.
+                let exit_code = if report.fail_fast_triggered { 1 } else { 130 };
 
                 // The runtimes were forgotten above. Terminate the process with
                 // a platform-specific function.
                 hard_exit(exit_code);
+            }
+
+            // A normal exit would tear the process down under threads that may
+            // be inside a driver call, which can hang on Windows.
+            if !drained {
+                hard_exit(0);
             }
 
             // Otherwise, allow graceful shutdown and normal exit:
@@ -274,6 +297,16 @@ pub fn run_cli_with_code(cli: Box<Cli>, arg: SystemArgs, feature_stack: Arc<Feat
         }
     }
 }
+
+/// How long exit waits for tokio tasks to finish, so a stuck blocking call
+/// can't keep it alive. Tasks stop at their next await, so this is rarely hit.
+pub const TOKIO_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long exit waits for dbt runtime workers to finish their cleanup, so a
+/// hung callback can't keep it alive. Longer than the tokio wait because
+/// workers close warehouse connections over the network, which can be slow or
+/// retry.
+pub const DBT_RUNTIME_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub fn print_trimmed_error(msg: String) {
     let mut stderr = io::stderr();
@@ -311,7 +344,7 @@ pub fn print_trimmed_error(msg: String) {
 #[cfg(target_os = "windows")]
 /// Terminates the current process with the given exit code, without waiting for
 /// threads to clean up
-fn hard_exit(exit_code: i32) -> ! {
+pub fn hard_exit(exit_code: i32) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 
     unsafe {
@@ -326,6 +359,6 @@ fn hard_exit(exit_code: i32) -> ! {
 #[cfg(not(target_os = "windows"))]
 /// Terminates the current process with the given exit code, without waiting for
 /// threads to clean up
-fn hard_exit(exit_code: i32) -> ! {
+pub fn hard_exit(exit_code: i32) -> ! {
     std::process::exit(exit_code)
 }

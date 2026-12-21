@@ -20,16 +20,16 @@ use arrow_schema::*;
 use dbt_adapter_core::AdapterType;
 use dbt_adapter_core::ExecutionPhase;
 use dbt_adapter_engine::MapReduce;
-use dbt_adapter_engine::cow::uppercase;
-use dbt_adapter_sql::ident::Ident;
+use dbt_adapter_sql::ident::bigquery::Ident;
+use dbt_adapter_sql::ident::bigquery::is_sys_identifier;
 use dbt_adbc::*;
 use dbt_common::cancellation::Cancellable;
 use dbt_common::cancellation::CancellationToken;
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::common::ResolvedQuoting;
 use dbt_schemas::schemas::dbt_column::DbtColumn;
 use dbt_schemas::schemas::legacy_catalog::*;
 use dbt_schemas::schemas::relations::base::*;
+use dbt_schemas_core::dbt_types::RelationType;
 use indexmap::IndexMap;
 use minijinja::State;
 
@@ -94,7 +94,8 @@ fn relations_from_table_listing(
         let schema = table_schemas.value(i);
         let identifier = table_names.value(i);
         let relation_type =
-            RelationType::from_adapter_type(AdapterType::Bigquery, table_types.value(i));
+            RelationType::from_adapter_type(AdapterType::Bigquery, table_types.value(i))
+                .map_err(|e| AdapterError::new(AdapterErrorKind::Internal, e.to_string()))?;
 
         result.push(Arc::new(
             Relation::new(
@@ -141,7 +142,8 @@ WHERE
         let schema = table_schemas.value(i);
         let identifier = table_names.value(i);
         let relation_type =
-            RelationType::from_adapter_type(AdapterType::Bigquery, table_types.value(i));
+            RelationType::from_adapter_type(AdapterType::Bigquery, table_types.value(i))
+                .map_err(|e| AdapterError::new(AdapterErrorKind::Internal, e.to_string()))?;
 
         result.push(Arc::new(
             Relation::new(
@@ -541,50 +543,43 @@ fn qualifier_options_for_info_schema_view(
 ///       the specific requirements for the given view name since this is only used to
 ///       fetch the view schema, so the specific location doesn't really matter.
 pub(crate) fn generate_system_table_fqn(
-    dataset: &str,
+    dataset: &dbt_adapter_sql::ident::Ident,
     view_name: &str,
     user_preferred_region: Option<&str>,
 ) -> String {
-    let sys_identifier = uppercase(view_name.into());
-    let rendered_sys_identifier = if sys_identifier
-        .chars()
-        .all(|c| c == '_' || c.is_ascii_uppercase())
-    {
-        sys_identifier.to_string()
+    let dataset = dataset.display(AdapterType::Bigquery);
+    let uppercase_view_name = view_name.to_uppercase();
+    let qualifier_options = qualifier_options_for_info_schema_view(&uppercase_view_name);
+    let sys_ident = if is_sys_identifier(&uppercase_view_name) {
+        Ident::plain(uppercase_view_name)
     } else {
-        dbt_adapter_sql::ident::quote_identifier(&sys_identifier, AdapterType::Bigquery)
+        Ident::from_unquoted(uppercase_view_name)
     };
+    let region_ident = |region: &str| Ident::new(format!("region-{region}"));
 
-    match qualifier_options_for_info_schema_view(&sys_identifier) {
+    match qualifier_options {
         Some(qualifier_option) => match qualifier_option.requirement {
             QualifierRequirement::RegionOnly => {
-                let region = user_preferred_region.unwrap_or("us");
-                let region = dbt_adapter_sql::ident::quote_identifier(
-                    &format!("region-{region}"),
-                    AdapterType::Bigquery,
-                );
-                format!("{region}.INFORMATION_SCHEMA.{rendered_sys_identifier}")
+                let region = region_ident(user_preferred_region.unwrap_or("us"));
+                format!("{region}.INFORMATION_SCHEMA.{sys_ident}")
             }
             QualifierRequirement::DatasetOnly => {
-                format!("{dataset}.INFORMATION_SCHEMA.{rendered_sys_identifier}")
+                format!("{dataset}.INFORMATION_SCHEMA.{sys_ident}")
             }
             QualifierRequirement::DatasetOrRegion => {
                 // respect user's location preferences by querying the region directly if
                 // possible
                 match user_preferred_region {
-                    None => format!("{dataset}.INFORMATION_SCHEMA.{rendered_sys_identifier}"),
+                    None => format!("{dataset}.INFORMATION_SCHEMA.{sys_ident}"),
                     Some(region) => {
-                        let region = dbt_adapter_sql::ident::quote_identifier(
-                            &format!("region-{region}"),
-                            AdapterType::Bigquery,
-                        );
-                        format!("{region}.INFORMATION_SCHEMA.{rendered_sys_identifier}")
+                        let region = region_ident(region);
+                        format!("{region}.INFORMATION_SCHEMA.{sys_ident}")
                     }
                 }
             }
         },
         // This is technically an error, but we'll just let it fail when querying BQ
-        None => format!("INFORMATION_SCHEMA.{rendered_sys_identifier}"),
+        None => format!("INFORMATION_SCHEMA.{sys_ident}"),
     }
 }
 
@@ -599,11 +594,9 @@ pub fn build_relation_clauses_bigquery(
         let dataset = rel.schema_as_resolved_str()?;
         let table = rel.identifier_as_resolved_str()?;
 
-        let project = dbt_adapter_sql::ident::quote_identifier(&project, AdapterType::Bigquery);
-        let dataset = Ident::new(dataset, AdapterType::Bigquery)
-            .display(AdapterType::Bigquery)
-            .to_string();
-        let table = dbt_adapter_sql::ident::escape_string_literal(&table, AdapterType::Bigquery);
+        let project = Ident::from_unquoted(project.into_owned());
+        let dataset = Ident::new(dataset);
+        let table = dbt_adapter_sql::literal::escape_string_literal(&table, AdapterType::Bigquery);
         let db_key = format!("{project}.{dataset}");
 
         where_by_db
@@ -637,8 +630,8 @@ fn build_tables_freshness_query(database: &str, where_clauses: &[String]) -> Str
 }
 
 fn build_schema_freshness_query(database: &str, schema: &str) -> String {
-    let database = dbt_adapter_sql::ident::quote_identifier(database, AdapterType::Bigquery);
-    let schema = dbt_adapter_sql::ident::quote_identifier(schema, AdapterType::Bigquery);
+    let database = Ident::from_unquoted(database);
+    let schema = Ident::from_unquoted(schema);
     build_external_table_freshness_query(
         &format!("{database}.{schema}.__TABLES__"),
         &format!("{database}.{schema}.INFORMATION_SCHEMA.TABLES"),
@@ -763,14 +756,14 @@ fn run_freshness_task(
 /// `<project>.<dataset>.INFORMATION_SCHEMA.VIEWS` for a list of table identifiers.
 ///
 fn build_views_query(project: &str, dataset: &str, identifiers: &[String]) -> String {
-    let project = dbt_adapter_sql::ident::quote_identifier(project, AdapterType::Bigquery);
-    let dataset = dbt_adapter_sql::ident::quote_identifier(dataset, AdapterType::Bigquery);
+    let project = Ident::from_unquoted(project);
+    let dataset = Ident::from_unquoted(dataset);
     let literals = identifiers
         .iter()
         .map(|id| {
             format!(
                 "'{}'",
-                dbt_adapter_sql::ident::escape_string_literal(id, AdapterType::Bigquery)
+                dbt_adapter_sql::literal::escape_string_literal(id, AdapterType::Bigquery)
             )
         })
         .collect::<Vec<_>>()
@@ -1230,13 +1223,23 @@ impl MetadataAdapter for BigqueryMetadataAdapter {
                     && let Some(time_partitioning_type) =
                         schema.metadata().get("TimePartitioning.Type")
                 {
-                    schema_builder.push(Field::new(
-                        "_PARTITIONTIME",
-                        DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
-                        true,
-                    ));
+                    let pseudo_meta = std::collections::HashMap::from([(
+                        crate::sql_types::BIGQUERY_PSEUDO_COLUMN_METADATA_KEY.to_string(),
+                        "true".to_string(),
+                    )]);
+                    schema_builder.push(
+                        Field::new(
+                            "_PARTITIONTIME",
+                            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                            true,
+                        )
+                        .with_metadata(pseudo_meta.clone()),
+                    );
                     if time_partitioning_type == "DAY" {
-                        schema_builder.push(Field::new("_PARTITIONDATE", DataType::Date32, true));
+                        schema_builder.push(
+                            Field::new("_PARTITIONDATE", DataType::Date32, true)
+                                .with_metadata(pseudo_meta),
+                        );
                     }
                 }
 
@@ -1690,10 +1693,10 @@ fn classify_listing_failure(e: &AdapterError) -> ListingFailure {
 
 /// Fallback when object is not found in `INFORMATION_SCHEMA.TABLES`
 fn bigquery_routine_fallback_sql(database: &str, schema: &str, identifier: &str) -> String {
-    let database = dbt_adapter_sql::ident::quote_identifier(database, AdapterType::Bigquery);
-    let schema = dbt_adapter_sql::ident::quote_identifier(schema, AdapterType::Bigquery);
+    let database = Ident::from_unquoted(database);
+    let schema = Ident::from_unquoted(schema);
     let identifier =
-        dbt_adapter_sql::ident::escape_string_literal(identifier, AdapterType::Bigquery);
+        dbt_adapter_sql::literal::escape_string_literal(identifier, AdapterType::Bigquery);
     format!(
         "SELECT routine_catalog AS table_catalog,
                     routine_schema AS table_schema,
@@ -1753,6 +1756,14 @@ pub fn get_relation_routine_fallback(
     Ok(Some(Box::new(relation)))
 }
 
+/// A dataset whose name starts with `_` is hidden, and BigQuery listing omits it.
+///
+/// In Core, `list_datasets` is called without the `include_all` parameter.
+/// Reference: https://github.com/dbt-labs/dbt-adapters/blob/860da89225e2ecf1bf47038f5ac40d4eaa4019a2/dbt-bigquery/src/dbt/adapters/bigquery/connections.py#L619
+pub(crate) fn is_hidden_dataset(name: &str) -> bool {
+    name.starts_with('_')
+}
+
 /// BigQuery surfaces access-control failures as googleapi HTTP 403 errors.
 /// This covers both plain IAM denials (e.g. the executing identity lacks
 /// `bigquery.datasets.create`) and VPC Service Controls policy violations.
@@ -1770,6 +1781,8 @@ fn is_bigquery_permission_error(e: &AdapterError) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use dbt_adapter_engine::cow::uppercase;
+
     use super::*;
     use crate::stmt_splitter::{DefaultStmtSplitter, StmtSplitter};
 
@@ -1846,7 +1859,7 @@ mod tests {
     fn table_listing_queries_information_schema_without_get_objects() {
         use crate::cache::RelationCache;
         use crate::config::AdapterConfig;
-        use crate::engine::AdbcEngine;
+        use crate::engine::{AdbcEngine, CloudProjectIds};
         use crate::engine::query_comment::QueryCommentConfig;
         use crate::sql_types::DefaultTypeOps;
         use adbc_core::PartitionedResult;
@@ -1976,10 +1989,13 @@ mod tests {
             Arc::new(RelationCache::default()),
             BTreeMap::new(),
             None,
-            None,
+            CloudProjectIds::default(),
         );
         let executed = Arc::new(Mutex::new(Vec::new()));
-        let mut conn = ConnectionGuard::new(Box::new(ListingConnection(Arc::clone(&executed))));
+        let mut conn = ConnectionGuard::new(
+            AdapterType::Bigquery,
+            Box::new(ListingConnection(Arc::clone(&executed))),
+        );
         let db_schema = CatalogAndSchema {
             rendered_catalog: "`p`".to_string(),
             rendered_schema: "`d`".to_string(),
@@ -2127,11 +2143,19 @@ mod tests {
     fn test_generate_system_table_fqn_always_dataset_only() {
         let dataset_only_view = "PARTITIONS";
         assert_eq!(
-            generate_system_table_fqn("`my-project`", dataset_only_view, None),
+            generate_system_table_fqn(
+                &Ident::new("my-project").into_inner(),
+                dataset_only_view,
+                None
+            ),
             "`my-project`.INFORMATION_SCHEMA.PARTITIONS"
         );
         assert_eq!(
-            generate_system_table_fqn("`my-project`", dataset_only_view, Some("eu")),
+            generate_system_table_fqn(
+                &Ident::new("my-project").into_inner(),
+                dataset_only_view,
+                Some("eu")
+            ),
             "`my-project`.INFORMATION_SCHEMA.PARTITIONS"
         );
     }
@@ -2146,12 +2170,20 @@ mod tests {
         let dataset_or_region_view = "TABLES";
 
         assert_eq!(
-            generate_system_table_fqn("`my_dataset`", dataset_or_region_view, None),
+            generate_system_table_fqn(
+                &Ident::from_unquoted("my_dataset").into_inner(),
+                dataset_or_region_view,
+                None
+            ),
             "`my_dataset`.INFORMATION_SCHEMA.TABLES"
         );
         // prefer user's region settings if specified
         assert_eq!(
-            generate_system_table_fqn("`my_dataset`", dataset_or_region_view, Some("eu")),
+            generate_system_table_fqn(
+                &Ident::from_unquoted("my_dataset").into_inner(),
+                dataset_or_region_view,
+                Some("eu")
+            ),
             "`region-eu`.INFORMATION_SCHEMA.TABLES"
         );
     }
@@ -2167,20 +2199,44 @@ mod tests {
 
         // use US as the default region if the user hasn't specified one
         assert_eq!(
-            generate_system_table_fqn("`my_dataset`", region_only_view, None),
+            generate_system_table_fqn(
+                &Ident::from_unquoted("my_dataset").into_inner(),
+                region_only_view,
+                None
+            ),
             "`region-us`.INFORMATION_SCHEMA.JOBS"
         );
         // prefer user's region settings if specified
         assert_eq!(
-            generate_system_table_fqn("`my_dataset`", region_only_view, Some("eu")),
+            generate_system_table_fqn(
+                &Ident::from_unquoted("my_dataset").into_inner(),
+                region_only_view,
+                Some("eu")
+            ),
             "`region-eu`.INFORMATION_SCHEMA.JOBS"
+        );
+    }
+
+    #[test]
+    fn generate_system_table_fqn_quotes_empty_and_keyword_view_names() {
+        assert_eq!(
+            generate_system_table_fqn(&Ident::from_unquoted("dataset").into_inner(), "", None),
+            "INFORMATION_SCHEMA.``"
+        );
+        assert_eq!(
+            generate_system_table_fqn(
+                &Ident::from_unquoted("dataset").into_inner(),
+                "select",
+                None
+            ),
+            "INFORMATION_SCHEMA.`SELECT`"
         );
     }
 
     #[test]
     fn generate_system_table_fqn_quotes_unknown_view_and_region() {
         let fqn = generate_system_table_fqn(
-            "`dataset`",
+            &Ident::from_unquoted("dataset").into_inner(),
             r"unknown\`; SELECT 1; --",
             Some(r"eu\`; SELECT 2; --"),
         );
@@ -2192,8 +2248,11 @@ mod tests {
             vec![sql.as_str()]
         );
 
-        let region_fqn =
-            generate_system_table_fqn("`dataset`", "JOBS", Some(r"eu\`; SELECT 2; --"));
+        let region_fqn = generate_system_table_fqn(
+            &Ident::from_unquoted("dataset").into_inner(),
+            "JOBS",
+            Some(r"eu\`; SELECT 2; --"),
+        );
         let region_sql = format!("SELECT * FROM {region_fqn} LIMIT 0");
         assert_eq!(
             DefaultStmtSplitter.split(&region_sql, AdapterType::Bigquery),
@@ -2586,7 +2645,7 @@ mod tests {
         let string_array = column.as_any().downcast_ref::<StringArray>().unwrap();
         let relation_type_name = uppercase(string_array.value(0).into());
         let relation_type =
-            RelationType::from_adapter_type(AdapterType::Bigquery, &relation_type_name);
+            RelationType::from_adapter_type(AdapterType::Bigquery, &relation_type_name).unwrap();
 
         assert_eq!(relation_type, RelationType::Function);
     }

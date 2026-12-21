@@ -32,6 +32,7 @@ use crate::RunTasksArgs;
 use crate::context::{ExtendedCtx, RunCacheCtx, TaskRunnerCtx, TaskRunnerCtxInner};
 use crate::run_cache_lifecycle::{RunCacheLifecycle, RunCacheServiceLifecycle};
 use crate::span_manager::SpanManager;
+use crate::sql_rewriter::SqlRewriter;
 use crate::static_analysis_buckets::StaticAnalysisBuckets;
 use crate::task::Task;
 use crate::task_spans::populate_span_manager;
@@ -41,6 +42,7 @@ use crate::test_aggregation::GenericTestRelationships;
 pub trait TaskRunnerCtxFactory: Send + Sync + 'static {
     fn rendering_listener_factory(&self) -> Arc<dyn RenderingEventListenerFactory>;
     fn sources_extractor(&self) -> Arc<dyn SourcesExtractor>;
+    fn sql_rewriter(&self) -> Arc<dyn SqlRewriter>;
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn build(
@@ -73,6 +75,7 @@ pub trait TaskRunnerCtxFactory: Send + Sync + 'static {
                 run_task_args.io.in_dir.as_ref(),
                 run_task_args.io.out_dir.as_ref(),
                 &schedule.selected_nodes,
+                resolver_state.adapter_type,
             );
             sm
         });
@@ -138,13 +141,24 @@ pub trait TaskRunnerCtxFactory: Send + Sync + 'static {
             }
 
             let sources_extractor = self.sources_extractor();
+            let runnable_set = schedule
+                .selected_nodes
+                .iter()
+                .filter(|id| resolver_state.nodes.get_node(id).is_some())
+                .cloned()
+                .collect();
             let run_cache_ctx = RunCacheCtx {
                 run_cache_metadata,
                 run_cache_dev_cloned_nodes: SccHashMap::default(),
+                on_run_end_executions: SccHashMap::default(),
                 run_cache_deferred_fqns,
                 run_cache_service_requested: run_cache_service.requested,
                 run_cache_service_config: run_cache_service.config.clone(),
                 run_cache_service_client: run_cache_service.client.clone(),
+                state_disabled_by: dbt_state::node_state_config::resolve_state_disabled_by(
+                    &resolver_state.nodes,
+                    &runnable_set,
+                ),
                 state_explain_log_path,
                 view_traverser: adapter.metadata_adapter().map(|metadata_adapter| {
                     Arc::new(ViewDefinitionTraverser::new(
@@ -152,8 +166,13 @@ pub trait TaskRunnerCtxFactory: Send + Sync + 'static {
                         Arc::clone(&sources_extractor),
                     ))
                 }),
+                table_function_resolutions: Default::default(),
                 heuristic_clock: std::sync::OnceLock::new(),
                 prefetch: Default::default(),
+                schema_prefetch: Default::default(),
+                dependency_kinds: std::sync::OnceLock::new(),
+                selected_target_fqns: std::sync::OnceLock::new(),
+                source_freshness_overrides: std::sync::OnceLock::new(),
                 shared_event_order: shared_event_order.unwrap_or_default(),
                 telemetry_session_start: std::sync::OnceLock::new(),
                 telemetry_session_ended: std::sync::atomic::AtomicBool::new(false),
@@ -177,6 +196,7 @@ pub trait TaskRunnerCtxFactory: Send + Sync + 'static {
                     execute,
                     adapter_globals,
                     sources_extractor,
+                    self.sql_rewriter(),
                     run_cache_ctx,
                 )),
                 schema_cache,

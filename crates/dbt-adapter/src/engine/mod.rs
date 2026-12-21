@@ -21,14 +21,20 @@ mod adapter_engine;
 pub use adapter_engine::AdapterEngine;
 
 mod adbc;
-pub use adbc::AdbcEngine;
+#[cfg(test)]
+pub(crate) use adbc::config_fingerprint;
 pub(crate) use adbc::resolve_connection_config;
+pub use adbc::{AdbcEngine, CloudProjectIds};
+
+mod database;
 
 mod record_replay;
 pub use record_replay::RecordReplayEngine;
 
 mod sidecar;
 pub use sidecar::SidecarEngine;
+
+pub(crate) mod stmt;
 
 /// Execute query and retry in case of an error. Retry is done (up to
 /// the given limit) regardless of the error encountered.
@@ -61,9 +67,12 @@ pub fn execute_query_with_retry(
         ) {
             Ok(result) => return Ok(result),
             Err(err) => {
-                last_error = Some(err.clone());
-                thread::sleep(Duration::from_secs(1));
                 attempt += 1;
+                // Wait only when another attempt follows, as dbt-adapters does.
+                if attempt < retry_limit {
+                    thread::sleep(Duration::from_secs(1));
+                }
+                last_error = Some(err);
             }
         }
     }

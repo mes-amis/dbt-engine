@@ -1,22 +1,22 @@
 use core::fmt;
 use indexmap::IndexMap;
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::LazyLock;
 use std::{any::Any, collections::BTreeMap, fmt::Display, path::PathBuf, sync::Arc};
 
 use chrono::Utc;
-use dbt_adapter_core::{AdapterType, MICROBATCH_SUPPORTED_ADAPTERS};
+use dbt_adapter_core::AdapterType;
 use dbt_common::constants::{DBT_COMPILED_DIR_NAME, DBT_RUN_DIR_NAME};
-use dbt_common::io_args::{
-    ComputeArg, StaticAnalysisKind, StaticAnalysisOffReason, multi_adapter_enabled,
-};
+use dbt_common::io_args::{ComputeArg, StaticAnalysisKind, StaticAnalysisOffReason};
 use dbt_common::path::{DbtPath, get_snapshot_write_path, get_target_write_path};
 use dbt_common::tracing::dbt_emit::{emit_error_log_message, emit_warn_log_message};
 use dbt_common::{ErrorCode, FsResult, Span, err};
 use dbt_telemetry::{
-    ExecutionPhase, NodeAccess, NodeEvaluated, NodeLanguage, NodeProcessed, NodeType,
+    ExecutionPhase, NodeAccess, NodeEvaluated, NodeEvaluatedConfig, NodeLanguage, NodeProcessed,
+    NodeType,
 };
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
@@ -26,6 +26,7 @@ use crate::schemas::common::{
     Constraint, ConstraintSupport, ConstraintType, ExternalTable, PersistDocsConfig,
     RowFilterConfig, constraint_support, hooks_equal, normalize_sql,
 };
+use crate::schemas::dbt_catalogs::TableFormat;
 use crate::schemas::dbt_column::{DbtColumnRef, deserialize_dbt_columns, serialize_dbt_columns};
 use crate::schemas::manifest::GrantAccessToTarget;
 use crate::schemas::project::configs::common::log_state_mod_diff;
@@ -40,7 +41,7 @@ use crate::schemas::{
         Access, ClusterConfig, DbtChecksum, DbtContract, DbtIncrementalStrategy,
         DbtMaterialization, Expect, FreshnessDefinition, Given, IncludeExclude, NodeDependsOn,
         PartitionConfig, ResolvedQuoting, ScheduleConfig, SchemaOrigin, SchemaRefreshInterval,
-        SyncConfig,
+        SqlSchemaOrigin, SyncConfig,
     },
     macros::DbtMacro,
     manifest::common::DbtOwner,
@@ -263,8 +264,9 @@ pub trait InternalDbtNode:
         None
     }
     fn resource_type(&self) -> NodeType;
-    /// For a node of type [`NodeType::Experimental`], the kind of node the experimental added.
-    fn experimental_type(&self) -> Option<&str> {
+    /// For a node of a kind that a feature adds, the kind ([`InjectedNodeType::kind`]). Its
+    /// [`resource_type`](Self::resource_type) is [`NodeType::Experimental`], whatever its kind.
+    fn injected_kind(&self) -> Option<&str> {
         None
     }
     fn as_any(&self) -> &dyn Any;
@@ -325,7 +327,7 @@ pub trait InternalDbtNode:
     }
 
     // Incremental strategy validation
-    fn warn_on_microbatch(&self, _adapter_type: AdapterType) -> usize {
+    fn warn_on_microbatch(&self) -> usize {
         0
     }
 
@@ -404,11 +406,25 @@ pub trait InternalDbtNode:
             // Mirror write_file's filename rule for other node types: alias if non-empty,
             // else name.
             let alias = &self.base().alias;
-            if alias.is_empty() {
-                common.name.clone()
+            let name = if alias.is_empty() {
+                &common.name
             } else {
-                alias.clone()
+                alias
+            };
+            if Path::new(name).file_name() == Some(OsStr::new(name)) {
+                return name.clone();
             }
+            // The name is not a single file name: as a path it can leave the directory of
+            // the node. A unit test has no file of its own, so it keeps the last component
+            // of its name. Any other node is named after its file.
+            let file_name = if self.resource_type() == NodeType::UnitTest {
+                Path::new(name)
+                    .file_name()
+                    .or_else(|| Path::new(&common.name).file_name())
+            } else {
+                common.path.file_stem()
+            };
+            file_name.unwrap_or_default().to_string_lossy().into_owned()
         };
         match path_kind {
             NodePathKind::Compiled => {
@@ -531,6 +547,15 @@ pub trait InternalDbtNode:
 
         let node_checksum = common.checksum.to_checksum_string();
 
+        // Config that only some node types have. It is unset for the other node types.
+        let any = self.as_any();
+        let model = any
+            .downcast_ref::<DbtModel>()
+            .map(|model| &model.__model_attr__);
+        let snapshot = any.downcast_ref::<DbtSnapshot>();
+        let function = any.downcast_ref::<DbtFunction>();
+        let test = any.downcast_ref::<DbtTest>();
+
         // Use original_name for display if available (for truncated test names)
         NodeEvaluated::start(
             common.unique_id.clone(),
@@ -546,6 +571,47 @@ pub trait InternalDbtNode:
             defined_at_line,
             defined_at_column,
             node_checksum,
+            NodeEvaluatedConfig {
+                group: self.get_group(),
+                adapter: Some(base.adapter.as_ref().to_string()),
+                incremental_strategy: model.and_then(|model| {
+                    model
+                        .incremental_strategy
+                        .as_ref()
+                        .map(|strategy| strategy.to_string())
+                }),
+                snapshot_strategy: snapshot
+                    .and_then(|snapshot| snapshot.deprecated_config.strategy.clone()),
+                language: common.language.as_deref().map(node_language),
+                contract_enforced: model.map(|model| {
+                    model
+                        .contract
+                        .as_ref()
+                        .is_some_and(|contract| contract.enforced)
+                }),
+                access: model
+                    .map(|model| NodeAccess::from(&model.access))
+                    .or_else(|| {
+                        function
+                            .map(|function| NodeAccess::from(&function.__function_attr__.access))
+                    }),
+                versioned: model.map(|_| self.is_versioned()),
+                table_format: model.and_then(|model| model.table_format.clone()),
+                catalog_name: model.and_then(|model| model.catalog_name.clone()),
+                static_analysis: Some((*base.static_analysis.as_ref()).into()),
+                // The resolved config already applies `store_failures_as` and `--store-failures`.
+                store_failures: test
+                    .map(|test| test.deprecated_config.store_failures.unwrap_or(false)),
+                has_constraints: model.map(|model| {
+                    !model.constraints.is_empty()
+                        || base
+                            .columns
+                            .iter()
+                            .any(|column| !column.constraints.is_empty())
+                }),
+                has_cross_project_ref: Some(base.has_cross_project_ref),
+                has_deferred_ref: Some(base.has_deferred_ref),
+            },
         )
     }
 
@@ -630,11 +696,8 @@ pub trait InternalDbtNode:
             in_selection,
             self.get_group(),
         );
-        // Only worth reporting when nodes can run on different adapters.
-        if multi_adapter_enabled() {
-            event.adapter = Some(base.adapter.as_ref().to_string());
-        }
-        event.experimental_type = self.experimental_type().map(str::to_string);
+        event.adapter = Some(base.adapter.as_ref().to_string());
+        event.experimental_type = self.injected_kind().map(str::to_string);
         if let Some(language) = &common.language {
             event.set_language(node_language(language));
         }
@@ -759,14 +822,13 @@ pub trait InternalDbtNodeAttributes: InternalDbtNode {
         self.base().static_analysis_off_reason
     }
 
-    /// Returns the schema origin for this node.
+    /// Whether every node that reads this node gets the columns of its YAML:
+    /// the node has `schema_origin: local`.
     ///
-    /// For sources with `schema_origin: local`, the schema is derived from
-    /// YAML column definitions rather than fetched from the warehouse.
-    /// Default is `Remote` for all node types except sources that explicitly
-    /// configure `schema_origin: local`.
-    fn schema_origin(&self) -> SchemaOrigin {
-        SchemaOrigin::default()
+    /// Only a source, a snapshot and a model that is not ephemeral can have
+    /// it. They are the nodes that have a relation that other nodes read.
+    fn has_local_schema(&self) -> bool {
+        false
     }
 
     /// Returns the schema refresh interval for this node.
@@ -1486,16 +1548,12 @@ impl InternalDbtNode for DbtModel {
         self.__model_attr__.introspection
     }
 
-    fn warn_on_microbatch(&self, adapter_type: AdapterType) -> usize {
+    fn warn_on_microbatch(&self) -> usize {
         let uses_microbatch =
             self.__model_attr__.incremental_strategy == Some(DbtIncrementalStrategy::Microbatch);
         let forces_concurrent_batches = self.deprecated_config.concurrent_batches == Some(true);
 
-        usize::from(
-            uses_microbatch
-                && forces_concurrent_batches
-                && !MICROBATCH_SUPPORTED_ADAPTERS.contains(&adapter_type),
-        )
+        usize::from(uses_microbatch && forces_concurrent_batches)
     }
 
     fn get_group(&self) -> Option<String> {
@@ -1526,6 +1584,13 @@ impl InternalDbtNodeAttributes for DbtModel {
 
     fn serialized_config(&self) -> YmlValue {
         dbt_yaml::to_value(&self.deprecated_config).expect("Failed to serialize to YAML")
+    }
+
+    // An ephemeral model has no relation, so it has no columns that another
+    // node reads. Its `schema_origin` has no effect.
+    fn has_local_schema(&self) -> bool {
+        !matches!(self.materialized(), DbtMaterialization::Ephemeral)
+            && self.__model_attr__.schema_origin == SqlSchemaOrigin::Local
     }
 
     fn schema_refresh_interval(&self) -> Option<SchemaRefreshInterval> {
@@ -2722,8 +2787,8 @@ impl InternalDbtNodeAttributes for DbtSource {
         dbt_yaml::to_value(&self.deprecated_config).expect("Failed to serialize DbtModel")
     }
 
-    fn schema_origin(&self) -> SchemaOrigin {
-        self.__source_attr__.schema_origin
+    fn has_local_schema(&self) -> bool {
+        self.__source_attr__.schema_origin == SchemaOrigin::Local
     }
 
     fn schema_refresh_interval(&self) -> Option<SchemaRefreshInterval> {
@@ -3219,6 +3284,10 @@ impl InternalDbtNodeAttributes for DbtSnapshot {
         value
     }
 
+    fn has_local_schema(&self) -> bool {
+        self.__snapshot_attr__.schema_origin == SqlSchemaOrigin::Local
+    }
+
     fn schema_refresh_interval(&self) -> Option<SchemaRefreshInterval> {
         self.__snapshot_attr__
             .sync
@@ -3571,7 +3640,7 @@ impl InternalDbtNodeAttributes for DbtCheck {
     }
 }
 
-impl InternalDbtNode for DbtExperimentalNode {
+impl<T: InjectedNodeType> InternalDbtNode for T {
     fn into_jinja_fields(self: Arc<Self>) -> Arc<dyn crate::jinja_node::JinjaNodeFields> {
         self
     }
@@ -3579,22 +3648,22 @@ impl InternalDbtNode for DbtExperimentalNode {
         Box::new(Clone::clone(self))
     }
     fn common(&self) -> &CommonAttributes {
-        &self.__common_attr__
+        self.common_attributes()
     }
     fn base(&self) -> &NodeBaseAttributes {
-        &self.__base_attr__
+        self.base_attributes()
     }
     fn base_mut(&mut self) -> &mut NodeBaseAttributes {
-        &mut self.__base_attr__
+        self.base_attributes_mut()
     }
     fn common_mut(&mut self) -> &mut CommonAttributes {
-        &mut self.__common_attr__
+        self.common_attributes_mut()
     }
     fn resource_type(&self) -> NodeType {
         NodeType::Experimental
     }
-    fn experimental_type(&self) -> Option<&str> {
-        Some(&self.__experimental_attr__.experimental_type)
+    fn injected_kind(&self) -> Option<&str> {
+        Some(self.kind())
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -3606,43 +3675,41 @@ impl InternalDbtNode for DbtExperimentalNode {
         crate::schemas::serialization_utils::serialize_with_mode(self, mode)
     }
     fn has_same_config(&self, other: &dyn InternalDbtNode, _adapter_type: AdapterType) -> bool {
-        other
-            .as_any()
-            .downcast_ref::<DbtExperimentalNode>()
-            .is_some_and(|other| {
-                self.__base_attr__.enabled == other.__base_attr__.enabled
-                    && tags_eq_vec(&self.__common_attr__.tags, &other.__common_attr__.tags)
-                    && self.__common_attr__.meta == other.__common_attr__.meta
-            })
+        other.as_any().downcast_ref::<T>().is_some_and(|other| {
+            self.base_attributes().enabled == other.base_attributes().enabled
+                && tags_eq_vec(
+                    &self.common_attributes().tags,
+                    &other.common_attributes().tags,
+                )
+                && self.common_attributes().meta == other.common_attributes().meta
+        })
     }
-    /// The checksum covers the node's whole properties entry.
+    /// The checksum covers the file that defines the node.
     fn has_same_content(&self, other: &dyn InternalDbtNode, _adapter_type: AdapterType) -> bool {
-        other
-            .as_any()
-            .downcast_ref::<DbtExperimentalNode>()
-            .is_some_and(|other| {
-                self.__experimental_attr__.experimental_type
-                    == other.__experimental_attr__.experimental_type
-                    && self.__common_attr__.checksum == other.__common_attr__.checksum
-            })
+        other.as_any().downcast_ref::<T>().is_some_and(|other| {
+            self.common_attributes().checksum == other.common_attributes().checksum
+        })
     }
     fn set_detected_introspection(&mut self, _introspection: IntrospectionKind) {
-        panic!("DbtExperimentalNode does not support setting detected_unsafe");
+        panic!(
+            "a node of the kind `{}` does not support setting detected_unsafe",
+            self.kind()
+        );
     }
 }
 
-impl InternalDbtNodeAttributes for DbtExperimentalNode {
+impl<T: InjectedNodeType> InternalDbtNodeAttributes for T {
     fn materialized(&self) -> DbtMaterialization {
-        self.__base_attr__.materialized.clone()
+        self.base_attributes().materialized.clone()
     }
     fn quoting(&self) -> ResolvedQuoting {
-        self.__base_attr__.quoting
+        self.base_attributes().quoting
     }
     fn tags(&self) -> &[String] {
-        &self.__common_attr__.tags
+        &self.common_attributes().tags
     }
     fn meta(&self) -> &IndexMap<String, YmlValue> {
-        &self.__common_attr__.meta
+        &self.common_attributes().meta
     }
     fn serialized_config(&self) -> YmlValue {
         #[derive(Serialize)]
@@ -3652,17 +3719,23 @@ impl InternalDbtNodeAttributes for DbtExperimentalNode {
             meta: &'a IndexMap<String, YmlValue>,
         }
         dbt_yaml::to_value(Config {
-            enabled: self.__base_attr__.enabled,
-            tags: &self.__common_attr__.tags,
-            meta: &self.__common_attr__.meta,
+            enabled: self.base_attributes().enabled,
+            tags: &self.common_attributes().tags,
+            meta: &self.common_attributes().meta,
         })
         .expect("Failed to serialize to YAML")
     }
     fn search_name(&self) -> String {
-        self.__common_attr__.name.clone()
+        self.common_attributes().name.clone()
     }
     fn selector_string(&self) -> String {
-        self.__common_attr__.fqn.join(".")
+        self.common_attributes().fqn.join(".")
+    }
+}
+
+impl<T: InjectedNodeType> InjectedNode for T {
+    fn clone_arc(&self) -> Arc<dyn InjectedNode> {
+        Arc::new(Clone::clone(self))
     }
 }
 
@@ -4519,7 +4592,7 @@ impl InternalDbtNode for DbtMacro {
     }
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone)]
 pub struct Nodes {
     pub models: BTreeMap<String, Arc<DbtModel>>,
     pub seeds: BTreeMap<String, Arc<DbtSeed>>,
@@ -4536,11 +4609,9 @@ pub struct Nodes {
     pub functions: BTreeMap<String, Arc<DbtFunction>>,
     pub checks: BTreeMap<String, Arc<DbtCheck>>,
     pub macros: BTreeMap<String, Arc<DbtMacro>>,
-    /// Nodes added by experimentals, of any experimental type. Not in
-    /// [`Nodes::materializable_keys`]: an experimental node runs only when it is selected directly.
-    /// Never serialized: experimental data is opaque.
-    #[serde(skip)]
-    pub experimentals: BTreeMap<String, Arc<DbtExperimentalNode>>,
+    /// The nodes of the kinds that features add, of any type. Not in
+    /// [`Nodes::materializable_keys`]: such a node runs only when it is selected directly.
+    pub injected: BTreeMap<String, Arc<dyn InjectedNode>>,
     /// The root project name. Used to resolve the `package:this` selector.
     pub project_name: Option<String>,
 }
@@ -4628,10 +4699,10 @@ impl Nodes {
             .iter()
             .map(|(id, node)| (id.clone(), Arc::new((**node).clone())))
             .collect();
-        let experimentals = self
-            .experimentals
+        let injected = self
+            .injected
             .iter()
-            .map(|(id, node)| (id.clone(), Arc::new((**node).clone())))
+            .map(|(id, node)| (id.clone(), node.clone_arc()))
             .collect();
         Nodes {
             models,
@@ -4649,7 +4720,7 @@ impl Nodes {
             functions,
             checks,
             macros,
-            experimentals,
+            injected,
             project_name: self.project_name.clone(),
         }
     }
@@ -4742,7 +4813,7 @@ impl Nodes {
                     .map(|n| Arc::as_ref(n) as &dyn InternalDbtNodeAttributes)
             })
             .or_else(|| {
-                self.experimentals
+                self.injected
                     .get(unique_id)
                     .map(|n| Arc::as_ref(n) as &dyn InternalDbtNodeAttributes)
             })
@@ -4813,7 +4884,7 @@ impl Nodes {
                     .map(|n| n.clone() as Arc<dyn InternalDbtNodeAttributes>)
             })
             .or_else(|| {
-                self.experimentals
+                self.injected
                     .get(unique_id)
                     .map(|n| n.clone() as Arc<dyn InternalDbtNodeAttributes>)
             })
@@ -4836,7 +4907,7 @@ impl Nodes {
             || self.functions.contains_key(unique_id)
             || self.checks.contains_key(unique_id)
             || self.saved_queries.contains_key(unique_id)
-            || self.experimentals.contains_key(unique_id)
+            || self.injected.contains_key(unique_id)
     }
 
     /// Number of nodes yielded by [`Self::iter`].
@@ -4854,7 +4925,7 @@ impl Nodes {
             + self.semantic_models.len()
             + self.metrics.len()
             + self.saved_queries.len()
-            + self.experimentals.len()
+            + self.injected.len()
     }
 
     /// Every node with its unique id.
@@ -4926,7 +4997,7 @@ impl Nodes {
                     .map(|(id, node)| (id, Arc::as_ref(node) as &dyn InternalDbtNodeAttributes)),
             )
             .chain(
-                self.experimentals
+                self.injected
                     .iter()
                     .map(|(id, node)| (id, Arc::as_ref(node) as &dyn InternalDbtNodeAttributes)),
             );
@@ -4959,7 +5030,10 @@ impl IntoIterator for Nodes {
         let semantic_models = self.semantic_models.into_iter().map(f);
         let metrics = self.metrics.into_iter().map(f);
         let saved_queries = self.saved_queries.into_iter().map(f);
-        let experimentals = self.experimentals.into_iter().map(f);
+        let injected = self
+            .injected
+            .into_iter()
+            .map(|(id, node)| (id, node as Arc<dyn InternalDbtNodeAttributes>));
 
         let iter = models
             .chain(seeds)
@@ -4974,7 +5048,7 @@ impl IntoIterator for Nodes {
             .chain(semantic_models)
             .chain(metrics)
             .chain(saved_queries)
-            .chain(experimentals);
+            .chain(injected);
         Box::new(iter)
     }
 }
@@ -5036,10 +5110,10 @@ impl Nodes {
             .saved_queries
             .values_mut()
             .map(|arc| Arc::make_mut(arc) as &mut dyn InternalDbtNodeAttributes);
-        let map_experimentals = self
-            .experimentals
+        let map_injected = self
+            .injected
             .values_mut()
-            .map(|arc| Arc::make_mut(arc) as &mut dyn InternalDbtNodeAttributes);
+            .map(|arc| make_injected_mut(arc) as &mut dyn InternalDbtNodeAttributes);
 
         let iter = map_models
             .chain(map_seeds)
@@ -5054,8 +5128,52 @@ impl Nodes {
             .chain(map_semantic_models)
             .chain(map_metrics)
             .chain(map_saved_queries)
-            .chain(map_experimentals);
+            .chain(map_injected);
         Box::new(iter)
+    }
+
+    /// Sets `has_cross_project_ref` and `has_deferred_ref` on each node from its upstream nodes.
+    ///
+    /// Call it once deferral is final. `deferred_unique_ids` are the ids of the nodes that
+    /// `--defer` resolved from the state manifest. Only a node whose flags change is written,
+    /// because a write copies a node that the parsed state shares.
+    pub fn set_upstream_ref_flags<'a>(
+        &mut self,
+        deferred_unique_ids: impl IntoIterator<Item = &'a String>,
+    ) {
+        let deferred_unique_ids: std::collections::HashSet<&str> = deferred_unique_ids
+            .into_iter()
+            .map(String::as_str)
+            .collect();
+        let extended_model_ids: std::collections::HashSet<&str> = self
+            .models
+            .iter()
+            .filter(|(_, model)| model.is_extended_model())
+            .map(|(unique_id, _)| unique_id.as_str())
+            .collect();
+        let changed: Vec<(String, bool, bool)> = self
+            .iter()
+            .filter_map(|(unique_id, node)| {
+                let upstream_ids = &node.base().depends_on.nodes;
+                let has_cross_project_ref = upstream_ids
+                    .iter()
+                    .any(|upstream_id| extended_model_ids.contains(upstream_id.as_str()));
+                let has_deferred_ref = upstream_ids
+                    .iter()
+                    .any(|upstream_id| deferred_unique_ids.contains(upstream_id.as_str()));
+                let base = node.base();
+                (base.has_cross_project_ref != has_cross_project_ref
+                    || base.has_deferred_ref != has_deferred_ref)
+                    .then(|| (unique_id.clone(), has_cross_project_ref, has_deferred_ref))
+            })
+            .collect();
+        for (unique_id, has_cross_project_ref, has_deferred_ref) in changed {
+            if let Some(node) = self.get_value_mut(&unique_id) {
+                let base = node.base_mut();
+                base.has_cross_project_ref = has_cross_project_ref;
+                base.has_deferred_ref = has_deferred_ref;
+            }
+        }
     }
 
     pub fn get_value_mut(&mut self, unique_id: &str) -> Option<&mut dyn InternalDbtNodeAttributes> {
@@ -5123,9 +5241,9 @@ impl Nodes {
                     .map(|arc| Arc::make_mut(arc) as &mut dyn InternalDbtNodeAttributes)
             })
             .or_else(|| {
-                self.experimentals
+                self.injected
                     .get_mut(unique_id)
-                    .map(|arc| Arc::make_mut(arc) as &mut dyn InternalDbtNodeAttributes)
+                    .map(|arc| make_injected_mut(arc) as &mut dyn InternalDbtNodeAttributes)
             })
     }
 
@@ -5233,7 +5351,7 @@ impl Nodes {
         self.groups.extend(other.groups);
         self.functions.extend(other.functions);
         self.checks.extend(other.checks);
-        self.experimentals.extend(other.experimentals);
+        self.injected.extend(other.injected);
     }
 
     pub fn warn_on_custom_materializations(&self) -> FsResult<()> {
@@ -5259,10 +5377,8 @@ impl Nodes {
     }
 
     pub fn warn_on_microbatch(&self, adapter_type: AdapterType) -> FsResult<()> {
-        let models_forcing_concurrent_batches: usize = self
-            .iter()
-            .map(|(_, node)| node.warn_on_microbatch(adapter_type))
-            .sum();
+        let models_forcing_concurrent_batches: usize =
+            self.iter().map(|(_, node)| node.warn_on_microbatch()).sum();
 
         if models_forcing_concurrent_batches > 0 {
             let maybe_plural_count_of_models = if models_forcing_concurrent_batches == 1 {
@@ -5410,8 +5526,7 @@ pub struct NodeBaseAttributes {
     /// downstream has to know the target default to answer "where does this run".
     ///
     /// Not part of `ManifestNodeBaseAttributes`, so it does not reach the manifest;
-    /// it is serialized only into the partial-parse cache, which a `dbt_version`
-    /// change invalidates.
+    /// it is serialized only into the node payload of the parse metadata.
     pub adapter: AdapterType,
     /// The compute platforms this node's output is pushed to after it
     /// materializes, from `+propagate`. Empty unless the node asked for it.
@@ -5424,7 +5539,7 @@ pub struct NodeBaseAttributes {
     /// Skipped when empty, unlike `adapter`. `adapter` always carries a value
     /// worth recording; `propagate` is empty for almost every node in almost
     /// every project, so serializing `[]` unconditionally would add a field to
-    /// every node in the partial-parse cache and in every dev-trace payload
+    /// every node payload of the parse metadata and in every dev-trace payload
     /// that serializes a node, to say nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub propagate: Vec<AdapterType>,
@@ -5441,6 +5556,10 @@ pub struct NodeBaseAttributes {
     pub enabled: bool,
     #[serde(skip_serializing, default = "crate::schemas::common::default_false")]
     pub extended_model: bool,
+    #[serde(skip)]
+    pub has_cross_project_ref: bool,
+    #[serde(skip)]
+    pub has_deferred_ref: bool,
 
     // Documentation persistence configuration
     pub persist_docs: Option<PersistDocsConfig>,
@@ -5502,6 +5621,8 @@ impl Default for NodeBaseAttributes {
             compute: None,
             enabled: false,
             extended_model: false,
+            has_cross_project_ref: false,
+            has_deferred_ref: false,
             persist_docs: None,
             columns: Vec::new(),
             refs: Vec::new(),
@@ -5580,6 +5701,7 @@ pub struct DbtSeedAttr {
     pub delimiter: Option<String>,
     pub root_path: Option<PathBuf>,
     pub catalog_name: Option<String>,
+    pub state: Option<crate::schemas::properties::SeedState>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -5661,76 +5783,57 @@ pub struct DbtCheckAttr {
     /// render task to produce compiled SQL later. Keeping the rendered text on the node means the
     /// query executed is byte-identical to the one the phase was inferred from.
     ///
-    /// Serialized: the incremental parse cache (`target/private/metadata/parse`) reconstructs check nodes
-    /// from this representation and then *executes* them, so dropping the rendered text here makes
-    /// every warm run report "no rendered SQL". (It does duplicate `raw_code` for checks that
-    /// contain no Jinja, which is the accepted cost of the round-trip.)
+    /// Serialized with the node, into the node payload of the parse metadata
+    /// (`target/private/metadata/parse`). It duplicates `raw_code` for checks that contain no
+    /// Jinja.
     pub compiled_sql: Option<String>,
 }
 
-/// A node an experimental adds to the project. Its kind is
-/// [`DbtExperimentalNodeAttr::experimental_type`].
+/// A node of a kind that a feature adds to dbt. [`Nodes`] holds these in one slot, whatever
+/// their type.
 ///
-/// The node holds what dbt needs to select, schedule and report it; the experimental's own data for
-/// it is opaque ([`ExperimentalData`]).
+/// Such a node writes no relation. It is not part of the manifest, is never selected by default,
+/// and is only ever selected directly (not through graph operators or `state:`).
 ///
-/// Experimental nodes write no relation. They are not part of the manifest, are never selected by
-/// default, and are only ever selected directly (not through graph operators or `state:`).
-#[skip_serializing_none]
-#[derive(Debug, Clone, Serialize, Default)]
-#[serde(rename_all = "snake_case")]
-#[derive(dbt_proc_macros::JinjaNodeFields)]
-pub struct DbtExperimentalNode {
-    pub __common_attr__: CommonAttributes,
-
-    pub __base_attr__: NodeBaseAttributes,
-
-    pub __experimental_attr__: DbtExperimentalNodeAttr,
+/// A feature doesn't implement this trait: it implements [`InjectedNodeType`] for its node type.
+pub trait InjectedNode: InternalDbtNodeAttributes {
+    /// A copy of the node behind a new `Arc`, for a caller that changes the node.
+    fn clone_arc(&self) -> Arc<dyn InjectedNode>;
 }
 
-#[derive(Debug, Clone, Serialize, Default)]
-#[serde(rename_all = "snake_case")]
-#[derive(dbt_proc_macros::JinjaNodeFields)]
-pub struct DbtExperimentalNodeAttr {
-    /// The kind of node, named by the experimental that added it (e.g. `widget`).
-    pub experimental_type: String,
-    /// The experimental's own data for this node. Never serialized.
-    #[serde(skip)]
-    pub data: ExperimentalData,
+/// The type of the nodes of a kind that a feature adds.
+///
+/// The type holds what dbt needs to select, schedule and report a node: its common and base
+/// attributes. Its other fields are the feature's own. A type that implements this trait is an
+/// [`InternalDbtNode`] and an [`InjectedNode`]. The feature gets its node back by type, with
+/// [`InternalDbtNode::as_any`].
+///
+/// Derive `Serialize` and [`JinjaNodeFields`](crate::jinja_node::JinjaNodeFields) for the type,
+/// with its attributes in fields named `__common_attr__` and `__base_attr__`, as dbt's own node
+/// types do, and skip the fields that dbt must not serialize.
+pub trait InjectedNodeType:
+    Any + Clone + fmt::Debug + Send + Sync + Serialize + crate::jinja_node::JinjaNodeFields
+{
+    /// The kind of node, e.g. `widget`: the prefix of its nodes' unique ids, and a value
+    /// `resource_type:` selects.
+    fn kind(&self) -> &str;
+
+    /// The node's common attributes.
+    fn common_attributes(&self) -> &CommonAttributes;
+    /// The node's common attributes, to change.
+    fn common_attributes_mut(&mut self) -> &mut CommonAttributes;
+    /// The node's base attributes.
+    fn base_attributes(&self) -> &NodeBaseAttributes;
+    /// The node's base attributes, to change.
+    fn base_attributes_mut(&mut self) -> &mut NodeBaseAttributes;
 }
 
-/// An experimental's data for one of its nodes, of a type only the experimental knows.
-#[derive(Clone)]
-pub struct ExperimentalData(Arc<dyn Any + Send + Sync>);
-
-impl ExperimentalData {
-    pub fn new<T: Any + Send + Sync>(data: T) -> Self {
-        Self(Arc::new(data))
+/// The node behind `node` to change: the node itself if nothing else holds it, or a copy of it.
+fn make_injected_mut(node: &mut Arc<dyn InjectedNode>) -> &mut dyn InjectedNode {
+    if Arc::get_mut(node).is_none() {
+        *node = node.clone_arc();
     }
-
-    /// The data, if it is a `T`.
-    pub fn get<T: Any>(&self) -> Option<&T> {
-        self.0.downcast_ref()
-    }
-}
-
-impl Default for ExperimentalData {
-    fn default() -> Self {
-        Self::new(())
-    }
-}
-
-impl fmt::Debug for ExperimentalData {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ExperimentalData(..)")
-    }
-}
-
-impl DbtExperimentalNode {
-    /// The experimental's data for this node, if it is a `T`.
-    pub fn experimental_data<T: Any>(&self) -> Option<&T> {
-        self.__experimental_attr__.data.get()
-    }
+    Arc::get_mut(node).expect("a new Arc has one owner")
 }
 
 #[skip_serializing_none]
@@ -5886,9 +5989,22 @@ pub struct DbtTestAttr {
 #[serde(rename_all = "snake_case")]
 pub struct TestMetadata {
     pub name: String,
-    #[serde(default)]
-    pub kwargs: BTreeMap<String, YmlValue>,
+    /// Kept sorted by key, so it serializes and iterates in key order.
+    #[serde(default, deserialize_with = "deserialize_sorted_kwargs")]
+    pub kwargs: IndexMap<String, YmlValue>,
     pub namespace: Option<String>,
+}
+
+/// Deserializes test kwargs in any key order and sorts them by key.
+fn deserialize_sorted_kwargs<'de, D>(
+    deserializer: D,
+) -> Result<IndexMap<String, YmlValue>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut kwargs = IndexMap::<String, YmlValue>::deserialize(deserializer)?;
+    kwargs.sort_unstable_keys();
+    Ok(kwargs)
 }
 
 #[skip_serializing_none]
@@ -5920,6 +6036,10 @@ pub struct DbtSnapshotAttr {
     pub snapshot_meta_column_names: SnapshotMetaColumnNames,
     #[serde(skip_serializing, default = "default_introspection")]
     pub introspection: IntrospectionKind,
+    /// Where the columns of the snapshot come from, for every node that reads
+    /// it: `analysis` when no config layer sets `static_analysis_config.schema_origin`.
+    #[serde(default, skip_serializing_if = "SqlSchemaOrigin::is_analysis")]
+    pub schema_origin: SqlSchemaOrigin,
     pub sync: Option<SyncConfig>,
     /// dbt State configs, read by the run-cache at run time.
     pub state: Option<crate::schemas::properties::ModelState>,
@@ -5978,8 +6098,10 @@ pub struct DbtSourceAttr {
     pub user_quoting: Option<crate::schemas::common::DbtQuoting>,
     #[serialize_always]
     pub freshness: Option<FreshnessDefinition>,
-    /// Specifies where the schema metadata originates: 'remote' (default) or 'local'
-    #[serde(default)]
+    /// Where the columns of the source come from, for every node that reads
+    /// it: `remote` when no config layer sets `static_analysis_config.schema_origin`
+    /// or the deprecated `schema_origin`.
+    #[serde(default, skip_serializing_if = "SchemaOrigin::is_remote")]
     pub schema_origin: SchemaOrigin,
     pub sync: Option<SyncConfig>,
     /// Reference: https://github.com/dbt-labs/dbt-mantle/blob/da5abca4f829b167bd1b1d5c6666c12cd8c719c0/core/dbt/artifacts/resources/v1/source_definition.py#L85-L86
@@ -6096,8 +6218,6 @@ pub struct DbtModel {
 }
 
 impl DbtModel {
-    /// Whether this is a BigQuery table or incremental model stored as Iceberg in a
-    /// resolved `biglake_metastore` catalog without `lakehouse_catalog`.
     pub fn is_bigquery_managed_iceberg_table(
         &self,
         catalogs: Option<&crate::schemas::dbt_catalogs::DbtCatalogs>,
@@ -6110,6 +6230,23 @@ impl DbtModel {
         {
             return Ok(false);
         }
+        let catalog_name = self
+            .__model_attr__
+            .catalog_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.eq_ignore_ascii_case("none"));
+        if catalog_name.is_none() {
+            if self.__common_attr__.language.as_deref() == Some("python") {
+                return Ok(false);
+            }
+            let table_format = TableFormat::parse(self.__model_attr__.table_format.as_deref())
+                .map_err(|err| {
+                    let message = format!("Model '{}': {err}", self.unique_id());
+                    Box::new(err.with_context(message))
+                })?;
+            return Ok(table_format.is_iceberg());
+        }
         let Some(catalogs) = catalogs else {
             return Ok(false);
         };
@@ -6117,8 +6254,7 @@ impl DbtModel {
         // unmanaged: the neighbouring parse checks propagate the same failure.
         let view = catalogs.view()?;
         Ok(view.catalogs.iter().any(|catalog| {
-            Some(catalog.name) == self.__model_attr__.catalog_name.as_deref()
-                && catalog.is_bigquery_managed_iceberg()
+            Some(catalog.name) == catalog_name && catalog.is_bigquery_managed_iceberg()
         }))
     }
 
@@ -7034,6 +7170,10 @@ pub struct DbtModelAttr {
     // TODO(anna): See if we _need_ to put these here, or if they can somehow be added to AdapterAttr.
     pub catalog_name: Option<String>,
     pub table_format: Option<String>,
+    /// Where the columns of the model come from, for every node that reads
+    /// it: `analysis` when no config layer sets `static_analysis_config.schema_origin`.
+    #[serde(default, skip_serializing_if = "SqlSchemaOrigin::is_analysis")]
+    pub schema_origin: SqlSchemaOrigin,
     pub sync: Option<SyncConfig>,
     /// Compiled SQL, populated only by callers that need to diff it (see
     /// [`InternalDbtNodeAttributes::compiled_code`]). Transient: never round-trips through the
@@ -7113,9 +7253,10 @@ mod tests {
 
     use super::{
         AbsorbedOverload, DbtAnalysis, DbtExposure, DbtFunction, DbtMacro, DbtModel, DbtSeed,
-        DbtSnapshot, DbtSource, DbtTest, InternalDbtNode, InternalDbtNodeAttributes, ModelConfig,
-        ModelFreshness, NodePathKind, constraint_equal, hooks_equal, model_constraint_equal,
-        normalize_description, persist_docs_configs_equal, quoting_equal, test_alias_config_equal,
+        DbtSnapshot, DbtSource, DbtTest, DbtUnitTest, InternalDbtNode, InternalDbtNodeAttributes,
+        ModelConfig, ModelFreshness, NodePathKind, constraint_equal, hooks_equal,
+        model_constraint_equal, normalize_description, persist_docs_configs_equal, quoting_equal,
+        test_alias_config_equal,
     };
     use crate::schemas::common::{
         Access, FreshnessPeriod, FreshnessRules, Hooks, ModelFreshnessRules, PersistDocsConfig,
@@ -7126,8 +7267,9 @@ mod tests {
     use crate::schemas::project::SnapshotMetaColumnNames;
     use crate::schemas::properties::ModelConstraint;
     use dbt_adapter_core::AdapterType;
+    use dbt_common::io_args::StaticAnalysisKind;
     use dbt_common::path::{DbtPath, path_separator_eq};
-    use dbt_telemetry::{ExecutionPhase, NodeAccess, NodeLanguage};
+    use dbt_telemetry::{ExecutionPhase, NodeAccess, NodeLanguage, NodeStaticAnalysis};
     use dbt_yaml::Verbatim;
     use std::sync::Arc;
 
@@ -7215,6 +7357,54 @@ mod tests {
             .join("generic_tests")
             .join("not_null_model_column_4f8cc80baaff29183132758d312c335a.sql");
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn alias_file_name_stays_in_the_node_directory() {
+        let (in_dir, out_dir) = (Path::new("/w"), Path::new("/w/target"));
+        let (run, compiled) = (NodePathKind::Executable, NodePathKind::Compiled);
+        let mut model = DbtModel::default();
+        model.__common_attr__.package_name = "pkg".to_string();
+        model.__common_attr__.path = DbtPath::from("models/m.sql");
+        model.__common_attr__.original_file_path = DbtPath::from("models/m.sql");
+        let mut unit_test = DbtUnitTest {
+            __common_attr__: model.__common_attr__.clone(),
+            ..Default::default()
+        };
+        for alias in ["../../x", "/abs/x", "a/b", ".."] {
+            model.__base_attr__.alias = alias.to_string();
+            unit_test.__base_attr__.alias = alias.to_string();
+            for (path, dir) in [
+                (model.get_node_path_abs(run, in_dir, out_dir), "run"),
+                (unit_test.get_node_path_abs(run, in_dir, out_dir), "run"),
+                (
+                    unit_test.get_node_path_abs(compiled, in_dir, out_dir),
+                    "compiled",
+                ),
+            ] {
+                let expected = out_dir.join(dir).join("pkg/models");
+                assert_eq!(path.parent(), Some(expected.as_path()), "{alias}");
+            }
+        }
+
+        // A model is named after its file, so two aliases that end in the same component
+        // do not share a file. A unit test keeps the last component of its name.
+        let file_name = |path: PathBuf| path.file_name().unwrap().to_owned();
+        model.__base_attr__.alias = "a/b".to_string();
+        unit_test.__base_attr__.alias = "a/b".to_string();
+        assert_eq!(
+            file_name(model.get_node_path_abs(run, in_dir, out_dir)),
+            "m.sql"
+        );
+        assert_eq!(
+            file_name(unit_test.get_node_path_abs(run, in_dir, out_dir)),
+            "b.sql"
+        );
+        model.__base_attr__.alias = "plain".to_string();
+        assert_eq!(
+            file_name(model.get_node_path_abs(run, in_dir, out_dir)),
+            "plain.sql"
+        );
     }
 
     #[test]
@@ -7306,6 +7496,49 @@ mod tests {
         );
         assert_eq!(event.access(), NodeAccess::Public);
         assert_eq!(event.language(), NodeLanguage::Python);
+    }
+
+    #[test]
+    fn function_node_evaluated_has_access_and_language() {
+        let mut function = function_with_paths("my_function", "functions/my_function.py");
+        function.__function_attr__.access = Access::Public;
+        function.__common_attr__.language = Some("python".to_string());
+
+        let event = function.get_node_evaluated_event(
+            ExecutionPhase::Run,
+            Path::new("/workspace"),
+            Path::new("/workspace/target"),
+        );
+        assert_eq!(event.access, Some(NodeAccess::Public as i32));
+        assert_eq!(event.language, Some(NodeLanguage::Python as i32));
+        assert_eq!(
+            event.adapter.as_deref(),
+            Some(function.__base_attr__.adapter.as_ref())
+        );
+        // Config that a function does not have.
+        assert_eq!(event.incremental_strategy, None);
+        assert_eq!(event.snapshot_strategy, None);
+        assert_eq!(event.contract_enforced, None);
+        assert_eq!(event.versioned, None);
+    }
+
+    /// The OTel goldens cover the other values. DuckDB models in the CLI tests cannot set
+    /// `table_format` or `catalog_name`, and no golden node configures `unsafe`.
+    #[test]
+    fn model_node_evaluated_has_table_format_catalog_and_unsafe() {
+        let mut model = DbtModel::default();
+        model.__model_attr__.table_format = Some("iceberg".to_string());
+        model.__model_attr__.catalog_name = Some("my_catalog".to_string());
+        model.__base_attr__.static_analysis = StaticAnalysisKind::Unsafe.into();
+
+        let event = model.get_node_evaluated_event(
+            ExecutionPhase::Run,
+            Path::new("/workspace"),
+            Path::new("/workspace/target"),
+        );
+        assert_eq!(event.table_format.as_deref(), Some("iceberg"));
+        assert_eq!(event.catalog_name.as_deref(), Some("my_catalog"));
+        assert_eq!(event.static_analysis(), NodeStaticAnalysis::Unsafe);
     }
 
     #[test]
@@ -8083,6 +8316,7 @@ mod tests {
     fn bigquery_managed_iceberg_table_classification() {
         use crate::schemas::common::DbtMaterialization;
         use crate::schemas::dbt_catalogs::DbtCatalogs;
+        use dbt_common::ErrorCode;
 
         let value: dbt_yaml::Value = dbt_yaml::from_str(
             r#"
@@ -8108,6 +8342,7 @@ catalogs:
 
         for (name, format, materialized, readable) in [
             (Some("bq"), None, DbtMaterialization::Table, true),
+            (Some(" bq "), None, DbtMaterialization::Table, true),
             (Some("bq"), None, DbtMaterialization::Incremental, true),
             (
                 Some("bq"),
@@ -8117,8 +8352,20 @@ catalogs:
             ),
             (Some("runtime"), None, DbtMaterialization::Table, false),
             (None, None, DbtMaterialization::Table, false),
-            (None, Some("iceberg"), DbtMaterialization::Table, false),
+            (None, Some("iceberg"), DbtMaterialization::Table, true),
             (Some("unknown"), None, DbtMaterialization::Table, false),
+            (
+                Some("unknown"),
+                Some("iceberg"),
+                DbtMaterialization::Table,
+                false,
+            ),
+            (
+                Some("none"),
+                Some("iceberg"),
+                DbtMaterialization::Table,
+                true,
+            ),
             (Some("bq"), Some("iceberg"), DbtMaterialization::View, false),
             (
                 Some("bq"),
@@ -8140,6 +8387,32 @@ catalogs:
                 "{name:?} {format:?} {materialized:?}"
             );
         }
+
+        let mut bare = DbtModel::default();
+        bare.__base_attr__.adapter = AdapterType::Bigquery;
+        bare.__base_attr__.materialized = DbtMaterialization::Table;
+        bare.__model_attr__.table_format = Some("iceberg".into());
+        assert!(
+            bare.is_bigquery_managed_iceberg_table(None).unwrap(),
+            "a BigQuery Iceberg table does not need catalogs.yml"
+        );
+
+        let mut invalid = bare.clone();
+        invalid.__common_attr__.unique_id = "model.test.invalid_upstream".into();
+        invalid.__model_attr__.table_format = Some("invalid_format".into());
+        let err = invalid.is_bigquery_managed_iceberg_table(None).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidConfig);
+        let message = err.to_string();
+        assert!(message.contains("'invalid_format'"), "{message}");
+        assert!(message.contains("model.test.invalid_upstream"), "{message}");
+
+        bare.__common_attr__.language = Some("python".into());
+        assert!(
+            !bare
+                .is_bigquery_managed_iceberg_table(Some(&catalogs))
+                .unwrap(),
+            "a BigQuery Python model does not use table_format to write Iceberg"
+        );
 
         // The adapter is part of the predicate: a Snowflake model declaring the same Iceberg
         // catalog is not a BigQuery-managed table.
@@ -8684,7 +8957,7 @@ catalogs:
         let with_checksum = |cols| {
             let mut m = enforced(model_with_columns(cols));
             m.__model_attr__.contract.as_mut().unwrap().checksum =
-                Some(YmlValue::string("abc".to_string()));
+                Some(Box::new(YmlValue::string("abc".to_string())));
             m
         };
         let old = with_checksum(vec![col("id", "int", "", vec![])]);
@@ -9172,6 +9445,105 @@ pub fn is_invalid_for_relation_comparison(node: &dyn InternalDbtNode) -> bool {
 }
 
 #[cfg(test)]
+mod schema_origin_tests {
+    use super::*;
+
+    fn model(schema_origin: SqlSchemaOrigin, materialized: DbtMaterialization) -> DbtModel {
+        DbtModel {
+            __base_attr__: NodeBaseAttributes {
+                materialized,
+                ..Default::default()
+            },
+            __model_attr__: DbtModelAttr {
+                schema_origin,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// A model and a snapshot that set nothing are `analysis`, and a source
+    /// is `remote`. None of them writes the key, and a payload that has no
+    /// key reads back as the same origin.
+    #[test]
+    fn a_node_that_sets_no_schema_origin_has_the_default_of_its_type() {
+        let model = DbtModelAttr::default();
+        assert_eq!(model.schema_origin, SqlSchemaOrigin::Analysis);
+        let model = serde_json::to_value(model).unwrap();
+        assert!(model.get("schema_origin").is_none(), "{model}");
+        let model: DbtModelAttr = serde_json::from_value(model).unwrap();
+        assert_eq!(model.schema_origin, SqlSchemaOrigin::Analysis);
+
+        let snapshot = DbtSnapshotAttr::default();
+        assert_eq!(snapshot.schema_origin, SqlSchemaOrigin::Analysis);
+        let snapshot = serde_json::to_value(snapshot).unwrap();
+        assert!(snapshot.get("schema_origin").is_none(), "{snapshot}");
+        let snapshot: DbtSnapshotAttr = serde_json::from_value(snapshot).unwrap();
+        assert_eq!(snapshot.schema_origin, SqlSchemaOrigin::Analysis);
+
+        assert_eq!(DbtSourceAttr::default().schema_origin, SchemaOrigin::Remote);
+    }
+
+    /// An origin that is not the default of the type is written and read back.
+    #[test]
+    fn a_node_writes_the_schema_origin_that_it_sets() {
+        let model = DbtModelAttr {
+            schema_origin: SqlSchemaOrigin::Local,
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&model).unwrap();
+        assert_eq!(value["schema_origin"], "local");
+        let model: DbtModelAttr = serde_json::from_value(value).unwrap();
+        assert_eq!(model.schema_origin, SqlSchemaOrigin::Local);
+
+        let snapshot = DbtSnapshotAttr {
+            schema_origin: SqlSchemaOrigin::Local,
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(value["schema_origin"], "local");
+    }
+
+    /// `local` gives the readers of a model, a snapshot and a source the YAML
+    /// columns of the node. A node of another type has no schema origin.
+    #[test]
+    fn a_local_node_gives_its_readers_its_yaml_columns() {
+        use DbtMaterialization::{Ephemeral, Table};
+
+        assert!(model(SqlSchemaOrigin::Local, Table).has_local_schema());
+        assert!(!model(SqlSchemaOrigin::Analysis, Table).has_local_schema());
+        // An ephemeral model has no relation.
+        assert!(!model(SqlSchemaOrigin::Local, Ephemeral).has_local_schema());
+
+        for origin in [SqlSchemaOrigin::Local, SqlSchemaOrigin::Analysis] {
+            let snapshot = DbtSnapshot {
+                __snapshot_attr__: DbtSnapshotAttr {
+                    schema_origin: origin,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert_eq!(
+                snapshot.has_local_schema(),
+                origin == SqlSchemaOrigin::Local
+            );
+        }
+        for origin in [SchemaOrigin::Local, SchemaOrigin::Remote] {
+            let source = DbtSource {
+                __source_attr__: DbtSourceAttr {
+                    schema_origin: origin,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert_eq!(source.has_local_schema(), origin == SchemaOrigin::Local);
+        }
+
+        assert!(!DbtSeed::default().has_local_schema());
+    }
+}
+
+#[cfg(test)]
 mod seed_has_same_content_tests {
     use std::path::PathBuf;
 
@@ -9502,6 +9874,8 @@ mod seed_has_same_content_tests {
                         require_fresh_data_from: Some(UpdatesOn::All),
                         evaluate_volatile_sql: Some(true),
                         compare_unrendered_code: None,
+                        compare_selected_columns: None,
+                        enabled: None,
                     })
                 }),
             ),
@@ -9744,81 +10118,125 @@ mod model_same_ref_representation_tests {
 }
 
 #[cfg(test)]
-mod experimental_node_tests {
+mod injected_node_tests {
     use super::*;
 
-    fn nodes_with_experimental_node() -> Nodes {
-        let mut node = DbtExperimentalNode::default();
+    /// The node type of a kind that a feature adds: `widget`.
+    #[derive(Debug, Clone, Default, Serialize, dbt_proc_macros::JinjaNodeFields)]
+    pub(super) struct Widget {
+        pub(super) __common_attr__: CommonAttributes,
+        pub(super) __base_attr__: NodeBaseAttributes,
+        /// The feature's own field.
+        #[serde(skip)]
+        pub(super) size: u64,
+    }
+
+    impl InjectedNodeType for Widget {
+        fn kind(&self) -> &str {
+            "widget"
+        }
+
+        fn common_attributes(&self) -> &CommonAttributes {
+            &self.__common_attr__
+        }
+        fn common_attributes_mut(&mut self) -> &mut CommonAttributes {
+            &mut self.__common_attr__
+        }
+        fn base_attributes(&self) -> &NodeBaseAttributes {
+            &self.__base_attr__
+        }
+        fn base_attributes_mut(&mut self) -> &mut NodeBaseAttributes {
+            &mut self.__base_attr__
+        }
+    }
+
+    fn nodes_with_a_widget() -> Nodes {
+        let mut node = Widget {
+            size: 3,
+            ..Default::default()
+        };
         node.__common_attr__.unique_id = "widget.shop.orders_widget".to_string();
-        node.__experimental_attr__.experimental_type = "widget".to_string();
         let mut nodes = Nodes::default();
         nodes
-            .experimentals
+            .injected
             .insert(node.__common_attr__.unique_id.clone(), Arc::new(node));
         nodes
     }
 
-    /// An experimental node is found and iterated like any other node, but is not in the default
+    /// An injected node is found and iterated like any other node, but is not in the default
     /// selection.
     #[test]
-    fn experimental_nodes_are_nodes_but_not_selected_by_default() {
-        let nodes = nodes_with_experimental_node();
+    fn injected_nodes_are_nodes_but_not_selected_by_default() {
+        let nodes = nodes_with_a_widget();
         let id = "widget.shop.orders_widget";
 
         assert!(nodes.contains(id));
         assert_eq!(nodes.node_count(), 1);
         assert_eq!(nodes.iter().count(), 1);
-        assert_eq!(nodes.iter().count(), 1);
         let node = nodes
             .get_node(id)
-            .expect("experimental node is found by unique id");
+            .expect("an injected node is found by unique id");
         assert_eq!(node.resource_type(), NodeType::Experimental);
-        assert_eq!(node.experimental_type(), Some("widget"));
+        assert_eq!(node.injected_kind(), Some("widget"));
         assert!(nodes.get_node_owned(id).is_some());
         assert_eq!(nodes.materializable_keys().count(), 0);
     }
 
-    /// An experimental gets back the value it stored, by type; nothing else can read it.
+    /// A feature gets its node back by type, with its own fields, which dbt doesn't serialize.
     #[test]
-    fn experimental_data_is_typed_and_opaque() {
-        #[derive(Debug, PartialEq)]
-        struct Widget {
-            size: u64,
-        }
-        let node = DbtExperimentalNode {
-            __experimental_attr__: DbtExperimentalNodeAttr {
-                experimental_type: "widget".to_string(),
-                data: ExperimentalData::new(Widget { size: 3 }),
-            },
-            ..Default::default()
-        };
+    fn a_feature_reads_its_node_by_type() {
+        let nodes = nodes_with_a_widget();
+        let node = nodes.get_node("widget.shop.orders_widget").unwrap();
         assert_eq!(
-            node.experimental_data::<Widget>(),
-            Some(&Widget { size: 3 })
+            node.as_any().downcast_ref::<Widget>().map(|w| w.size),
+            Some(3)
         );
-        assert_eq!(node.experimental_data::<u64>(), None);
-        let serialized = dbt_yaml::to_string(&node.__experimental_attr__).unwrap();
-        assert!(!serialized.contains("data"), "{serialized}");
+        assert!(node.as_any().downcast_ref::<DbtModel>().is_none());
+        let serialized = dbt_yaml::to_string(&node.serialize()).unwrap();
+        assert!(!serialized.contains("size"), "{serialized}");
+        assert!(
+            serialized.contains("resource_type: experimental"),
+            "{serialized}"
+        );
     }
 
-    /// Dependency resolution fills in an experimental node's `depends_on` through
-    /// `iter_values_mut`.
+    /// Dependency resolution fills in an injected node's `depends_on` through `iter_values_mut`.
+    /// A node that something else holds is copied first.
     #[test]
-    fn experimental_nodes_are_mutable_in_place() {
-        let mut nodes = nodes_with_experimental_node();
+    fn injected_nodes_are_mutable_in_place() {
+        let mut nodes = nodes_with_a_widget();
+        let shared = nodes.clone();
         for node in nodes.iter_values_mut() {
             node.base_mut()
                 .depends_on
                 .nodes
                 .push("model.shop.orders".to_string());
         }
-        assert_eq!(
-            nodes.experimentals["widget.shop.orders_widget"]
-                .__base_attr__
+        let depends_on = |nodes: &Nodes| {
+            nodes.injected["widget.shop.orders_widget"]
+                .base()
                 .depends_on
-                .nodes,
-            vec!["model.shop.orders".to_string()]
+                .nodes
+                .clone()
+        };
+        assert_eq!(depends_on(&nodes), ["model.shop.orders"]);
+        assert!(depends_on(&shared).is_empty());
+        // The copy is still the feature's type.
+        let node = nodes.get_value_mut("widget.shop.orders_widget").unwrap();
+        assert_eq!(
+            node.as_any().downcast_ref::<Widget>().map(|w| w.size),
+            Some(3)
         );
+    }
+
+    /// A deep clone copies each injected node.
+    #[test]
+    fn a_deep_clone_copies_injected_nodes() {
+        let nodes = nodes_with_a_widget();
+        let clone = nodes.deep_clone();
+        let id = "widget.shop.orders_widget";
+        assert!(!Arc::ptr_eq(&nodes.injected[id], &clone.injected[id]));
+        assert_eq!(clone.injected[id].injected_kind(), Some("widget"));
     }
 }
 
@@ -9849,7 +10267,12 @@ mod iter_tests {
         insert_two(&mut nodes.semantic_models, "semantic_model");
         insert_two(&mut nodes.metrics, "metric");
         insert_two(&mut nodes.saved_queries, "saved_query");
-        insert_two(&mut nodes.experimentals, "widget");
+        for name in ["b", "a"] {
+            nodes.injected.insert(
+                format!("widget.p.{name}"),
+                Arc::new(injected_node_tests::Widget::default()),
+            );
+        }
         nodes
     }
 

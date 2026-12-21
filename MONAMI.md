@@ -1,7 +1,7 @@
 # Mon Ami dbt engine fork
 
-Base: dbt-labs/dbt main (`5ec87d85a`).
-Python wheel version: `2.0.11+monami.1`. The engine reports `dbt-oss 2.0.11`.
+Base: dbt-labs/dbt main (`cceafabd0`).
+Python wheel version: `2.0.11+monami.2`. The engine reports `dbt-oss 2.0.11`.
 
 BigQuery relation discovery now uses the existing target-qualified
 `INFORMATION_SCHEMA.TABLES` query directly. The released driver's
@@ -26,6 +26,10 @@ Upstream closed issue 16318 by bumping the BigQuery ADBC driver to
 only on errors or cross-project misses. When syncing, keep the fork's
 direct query and drop upstream's `verify_adbc_listing` /
 `list_relations_via_adbc` path.
+
+The wheel crate is `crates/dbt-wheel-oss` (upstream renamed it from
+`dbt-sa-python`). Its `pyproject.toml` pins the `+monami.N` version in
+place of upstream's dynamic version.
 
 Remove the downstream override once an upstream version passes the same
 single-model network benchmark without the per-object metadata sweep.

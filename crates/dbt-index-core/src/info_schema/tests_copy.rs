@@ -241,7 +241,8 @@ fn copy_relations_supersede_across_epochs() {
     assert_eq!(rows[0]["row_count"], json!(200));
 }
 
-fn write_constraints_corpus(metadata_dir: &Path) {
+/// One `parse/nodes` epoch holding `rows`.
+fn write_parse_nodes(metadata_dir: &Path, rows: &[Value]) {
     let ts = DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC")));
     let utf8 = |name: &str| Field::new(name, DataType::Utf8, true);
     let list = |name: &str| {
@@ -251,7 +252,6 @@ fn write_constraints_corpus(metadata_dir: &Path) {
             false,
         )
     };
-
     let nodes_dir = metadata_dir.join(crate::ingest::PARSE_NODES_SUBDIR);
     std::fs::create_dir_all(&nodes_dir).unwrap();
     let nodes_schema = Arc::new(Schema::new(vec![
@@ -273,15 +273,85 @@ fn write_constraints_corpus(metadata_dir: &Path) {
         list("tags"),
         list("fqn"),
         list("depends_on"),
-        Field::new("ingested_at", ts.clone(), false),
+        Field::new("ingested_at", ts, false),
         Field::new("is_disabled", DataType::Int32, true),
         utf8("payload"),
     ]));
+    crate::parquet::write_table(&nodes_dir.join("v1_0.parquet"), nodes_schema, rows).unwrap();
+}
+
+/// A hook's phase is its only tag. `dbt.hooks` publishes it as `phase`, on both
+/// materializers, and has no `tags`.
+#[test]
+fn hooks_publish_their_phase() {
+    if crate::db::Db::open_memory().is_err() {
+        eprintln!("skipping: DuckDB driver unavailable");
+        return;
+    }
+    let metadata = tempfile::tempdir().unwrap();
+    let hook = |id: &str, tags: Value| {
+        json!({
+            "unique_id": id,
+            "resource_type": "operation",
+            "name": id,
+            "package_name": "pkg",
+            "tags": tags,
+            "fqn": ["pkg", "hooks", id],
+            "depends_on": [],
+            "ingested_at": "2026-09-08T12:00:00Z",
+            "is_disabled": 0,
+            "payload": "{}",
+        })
+    };
+    write_parse_nodes(
+        metadata.path(),
+        &[
+            hook("operation.pkg.pkg-on-run-start-0", json!(["on-run-start"])),
+            hook("operation.pkg.pkg-on-run-end-0", json!(["on-run-end"])),
+            hook("operation.pkg.untagged", json!([])),
+        ],
+    );
+
+    for how in [super::Materializer::Arrow, super::Materializer::Copy] {
+        let root = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        super::write_info_schema_with(how, metadata.path(), root.path(), staging.path()).unwrap();
+        let rows = super::tests::out_rows(&super::versioned_dir(root.path()), "dbt.hooks.parquet");
+        let phase_of = |id: &str| {
+            let row = rows
+                .iter()
+                .find(|r| r["unique_id"] == json!(id))
+                .unwrap_or_else(|| panic!("{how:?}: no hook {id}: {rows:?}"));
+            assert!(row.get("tags").is_none(), "{how:?}: hooks still have tags");
+            row["phase"].clone()
+        };
+        assert_eq!(
+            phase_of("operation.pkg.pkg-on-run-start-0"),
+            json!("on-run-start")
+        );
+        assert_eq!(
+            phase_of("operation.pkg.pkg-on-run-end-0"),
+            json!("on-run-end")
+        );
+        assert_eq!(phase_of("operation.pkg.untagged"), Value::Null, "{how:?}");
+    }
+}
+
+fn write_constraints_corpus(metadata_dir: &Path) {
+    let ts = DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC")));
+    let utf8 = |name: &str| Field::new(name, DataType::Utf8, true);
+    let list = |name: &str| {
+        Field::new(
+            name,
+            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+            false,
+        )
+    };
+
     let model_constraints = json!([{"type": "primary_key", "columns": ["order_id"]}]);
     let payload = json!({"__model_attr__": {"constraints": model_constraints}});
-    crate::parquet::write_table(
-        &nodes_dir.join("v1_0.parquet"),
-        nodes_schema,
+    write_parse_nodes(
+        metadata_dir,
         &[json!({
             "unique_id": "model.pkg.orders",
             "resource_type": "model",
@@ -294,8 +364,7 @@ fn write_constraints_corpus(metadata_dir: &Path) {
             "is_disabled": 0,
             "payload": payload.to_string(),
         })],
-    )
-    .unwrap();
+    );
 
     let columns_dir = metadata_dir.join(crate::ingest::PARSE_COLUMNS_SUBDIR);
     std::fs::create_dir_all(&columns_dir).unwrap();
@@ -1616,6 +1685,70 @@ fn generic_test_config_and_path_reach_data_tests_on_both_materializers() {
     }
 }
 
+/// A check view returns the rows of the published table, cut to the columns it offers. Check
+/// views extract fewer payload paths than the published tables; that must not change a row.
+#[test]
+fn check_views_return_the_published_rows() {
+    if crate::db::Db::open_memory().is_err() {
+        eprintln!("skipping: DuckDB driver unavailable");
+        return;
+    }
+    let metadata = tempfile::tempdir().unwrap();
+    write_node_config_corpus(metadata.path());
+
+    let open = |statements: &[String]| {
+        let mut db = crate::db::Db::open_memory().unwrap();
+        for stmt in statements {
+            db.execute_update(stmt)
+                .unwrap_or_else(|e| panic!("executing\n{stmt}\n{e}"));
+        }
+        db
+    };
+    let rows = |db: &mut crate::db::Db, sql: &str| {
+        let mut rows: Vec<String> = Vec::new();
+        for batch in db
+            .execute_query(sql)
+            .unwrap_or_else(|e| panic!("{sql}\n{e}"))
+        {
+            for row in 0..batch.num_rows() {
+                let cells: Vec<String> = (0..batch.num_columns())
+                    .map(|col| crate::format::cell_to_string(&batch, row, col))
+                    .collect();
+                rows.push(cells.join(" | "));
+            }
+        }
+        rows.sort();
+        rows
+    };
+    let checks = super::epoch_views::parse_safe_statements(metadata.path()).unwrap();
+    let mut published = open(
+        &super::epoch_views::generate(metadata.path())
+            .unwrap()
+            .statements,
+    );
+    let mut check_db = open(&checks);
+
+    let mut compared = Vec::new();
+    for view in super::parse_safe::VIEWS {
+        let target = format!("dbt.{}", view.name);
+        if !checks
+            .iter()
+            .any(|s| s.starts_with(&format!("CREATE OR REPLACE VIEW {target} AS")))
+        {
+            continue;
+        }
+        let cols: Vec<String> = view.cols.iter().map(|c| format!("\"{c}\"")).collect();
+        let sql = format!("SELECT {} FROM {target}", cols.join(", "));
+        assert_eq!(
+            rows(&mut check_db, &sql),
+            rows(&mut published, &sql),
+            "{target}"
+        );
+        compared.push(view.name);
+    }
+    assert!(compared.contains(&"models"), "compared {compared:?}");
+}
+
 /// Parse nodes written straight to `parse/nodes`, one JSON object per row with the fixed
 /// column set below.
 fn write_node_rows(metadata_dir: &Path, rows: &[Value]) {
@@ -2161,6 +2294,82 @@ fn catalog_types_match_declared_columns_case_insensitively() {
                 ),
             ],
             "{how:?}: one row per column, typed from the catalog"
+        );
+    }
+}
+
+/// Every information-schema parquet file must be uncompressed or ZSTD.
+///
+/// The docs site reads these files in the browser before DuckDB-WASM loads,
+/// with a parquet reader and decoders that ship on the first-paint critical
+/// path. Those libraries must stay minimal in size, so they cannot support
+/// arbitrary codecs: they decode only ZSTD and uncompressed pages. A writer
+/// that switches to another codec (Snappy, gzip, Brotli, LZ4, ...) breaks
+/// first paint for that table. Before you change a codec here, change
+/// `dbt-docs-server/web/src/shared/data-sources/duckdb/bootstrap.ts` and
+/// account for the bundle size it adds.
+#[test]
+fn info_schema_parquet_is_uncompressed_or_zstd_on_both_materializers() {
+    use parquet::basic::Compression;
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+
+    let metadata = tempfile::tempdir().unwrap();
+    // Rows in several tables, so the files have column chunks to inspect.
+    write_node_config_corpus(metadata.path());
+    write_catalog_stats_epoch(
+        metadata.path(),
+        1,
+        &[json!({
+            "unique_id": "model.pkg.a",
+            "table_type": "BASE TABLE",
+            "database_name": "db",
+            "schema_name": "sch",
+            "table_name": "a",
+            "row_count": 1,
+            "ingested_at": "2026-09-08T12:00:00Z",
+        })],
+    );
+
+    let mut materializers = vec![super::Materializer::Arrow];
+    if crate::db::Db::open_memory().is_ok() {
+        materializers.push(super::Materializer::Copy);
+    } else {
+        eprintln!("skipping COPY: DuckDB driver unavailable");
+    }
+    for how in materializers {
+        let root = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        super::write_info_schema_with(how, metadata.path(), root.path(), staging.path()).unwrap();
+        let dir = super::versioned_dir(root.path());
+
+        let mut tables_with_rows = 0;
+        for table in INFO_SCHEMA {
+            let file = std::fs::File::open(dir.join(table.file_name())).unwrap();
+            let reader = SerializedFileReader::new(file).unwrap();
+            let row_groups = reader.metadata().row_groups();
+            if row_groups.iter().any(|rg| rg.num_rows() > 0) {
+                tables_with_rows += 1;
+            }
+            for rg in row_groups {
+                for col in rg.columns() {
+                    assert!(
+                        matches!(
+                            col.compression(),
+                            Compression::UNCOMPRESSED | Compression::ZSTD(_)
+                        ),
+                        "{how:?}: {}.{} is compressed with {:?}; the first-paint \
+                         parquet reader decodes only ZSTD and uncompressed pages",
+                        table.qualified_name(),
+                        col.column_path(),
+                        col.compression(),
+                    );
+                }
+            }
+        }
+        // Guard against a vacuous pass: empty files have no column chunks.
+        assert!(
+            tables_with_rows >= 3,
+            "{how:?}: only {tables_with_rows} tables have rows, too few to check codecs"
         );
     }
 }

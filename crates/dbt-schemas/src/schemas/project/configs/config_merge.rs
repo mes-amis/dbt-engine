@@ -14,8 +14,11 @@ use indexmap::IndexMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::schemas::common::{DbtQuoting, DocsConfig, Hooks, merge_meta, merge_tags, merge_vec};
-use crate::schemas::properties::model_properties::{DataTestState, ModelState};
+use crate::schemas::common::{
+    DbtQuoting, DocsConfig, Hooks, SqlStaticAnalysisConfig, StaticAnalysisConfig, merge_meta,
+    merge_tags, merge_vec,
+};
+use crate::schemas::properties::model_properties::{DataTestState, ModelState, SeedState};
 use crate::schemas::serde::{
     IndexesConfig, OmissibleGrantConfig, PrimaryKeyConfig, StringOrArrayOfStrings,
 };
@@ -117,6 +120,47 @@ impl DefaultTo for Option<DocsConfig> {
     }
 }
 
+/// Field-level merge: each field falls back to the parent when the child leaves it unset.
+///
+/// A null is an unset key, for the mapping and for a field. It is not a third state as in
+/// `Omissible<Option<T>>`: the value that stops the inheritance of a field has a name (the
+/// default of the node, `schema_origin: remote` for a source), and an empty block, which YAML
+/// reads as null, stays equal to `{}`.
+impl DefaultTo for Option<StaticAnalysisConfig> {
+    fn inherit_from(&mut self, parent: &Self) {
+        if let Some(config) = self {
+            if let Some(parent_config) = parent {
+                // Destructured, so that a field added to the type does not
+                // compile until it inherits here as well.
+                let StaticAnalysisConfig { schema_origin } = config;
+                if schema_origin.is_none() {
+                    *schema_origin = parent_config.schema_origin.clone();
+                }
+            }
+        } else {
+            *self = parent.clone();
+        }
+    }
+}
+
+/// As for `Option<StaticAnalysisConfig>`.
+impl DefaultTo for Option<SqlStaticAnalysisConfig> {
+    fn inherit_from(&mut self, parent: &Self) {
+        if let Some(config) = self {
+            if let Some(parent_config) = parent {
+                // Destructured, so that a field added to the type does not
+                // compile until it inherits here as well.
+                let SqlStaticAnalysisConfig { schema_origin } = config;
+                if schema_origin.is_none() {
+                    *schema_origin = parent_config.schema_origin.clone();
+                }
+            }
+        } else {
+            *self = parent.clone();
+        }
+    }
+}
+
 /// Field-level merge: each `state:` key falls back to the parent layer only when
 /// this layer leaves it unset, so setting one key on a node does not drop the
 /// others configured at a less specific layer (#16135).
@@ -138,6 +182,8 @@ impl DefaultTo for Option<ModelState> {
             execute_hooks_on_any_reuse,
             compare_unrendered_code,
             ignore_external_modifications,
+            compare_selected_columns,
+            enabled,
         } = state;
         *lag_tolerance = lag_tolerance
             .take()
@@ -152,6 +198,9 @@ impl DefaultTo for Option<ModelState> {
         *compare_unrendered_code = compare_unrendered_code.or(parent_state.compare_unrendered_code);
         *ignore_external_modifications =
             ignore_external_modifications.or(parent_state.ignore_external_modifications);
+        *compare_selected_columns =
+            compare_selected_columns.or(parent_state.compare_selected_columns);
+        *enabled = enabled.or(parent_state.enabled);
     }
 }
 
@@ -170,12 +219,40 @@ impl DefaultTo for Option<DataTestState> {
             require_fresh_data_from,
             evaluate_volatile_sql,
             compare_unrendered_code,
+            compare_selected_columns,
+            enabled,
         } = state;
         *require_fresh_data_from = require_fresh_data_from
             .take()
             .or_else(|| parent_state.require_fresh_data_from.clone());
         *evaluate_volatile_sql = evaluate_volatile_sql.or(parent_state.evaluate_volatile_sql);
         *compare_unrendered_code = compare_unrendered_code.or(parent_state.compare_unrendered_code);
+        *compare_selected_columns =
+            compare_selected_columns.or(parent_state.compare_selected_columns);
+        *enabled = enabled.or(parent_state.enabled);
+    }
+}
+
+/// Field-level merge, as for [`Option<ModelState>`], for the `state:` keys seeds support.
+impl DefaultTo for Option<SeedState> {
+    fn inherit_from(&mut self, parent: &Self) {
+        let Some(parent_state) = parent.as_ref() else {
+            return;
+        };
+        let Some(state) = self.as_mut() else {
+            *self = Some(parent_state.clone());
+            return;
+        };
+        let SeedState {
+            execute_hooks_on_any_reuse,
+            ignore_external_modifications,
+            enabled,
+        } = state;
+        *execute_hooks_on_any_reuse =
+            execute_hooks_on_any_reuse.or(parent_state.execute_hooks_on_any_reuse);
+        *ignore_external_modifications =
+            ignore_external_modifications.or(parent_state.ignore_external_modifications);
+        *enabled = enabled.or(parent_state.enabled);
     }
 }
 
