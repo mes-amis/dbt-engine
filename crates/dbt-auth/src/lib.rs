@@ -6,6 +6,13 @@ use std::io;
 use dbt_adbc::{Backend, database};
 
 mod config;
+pub use config::AdapterConfig;
+
+mod method;
+pub use method::AuthMethod;
+
+#[cfg(test)]
+mod test_options;
 
 // Database-specific auth implementations
 mod athena;
@@ -17,17 +24,18 @@ mod databricks;
 mod duckdb;
 mod exasol;
 mod lake_compute;
+mod motherduck;
 mod postgres;
 mod redshift;
 mod salesforce;
 pub mod snowflake;
 mod spark;
 mod sqlserver;
-#[cfg(test)]
-mod test_options;
 
-pub use config::AdapterConfig;
-pub use duckdb::init::{DuckDbTarget, generate_duckdb_init_sql, motherduck_saas_mode_query};
+pub use duckdb::session_init::{
+    Settings as DuckDbSettings, generate_duckdb_init_sql, motherduck_saas_mode_query,
+};
+pub use duckdb::target::Target as DuckDbTarget;
 
 pub trait AuthWarningPrinter: Send + Sync {
     fn warn(&self, message: &str);
@@ -44,22 +52,42 @@ pub trait Auth: Send + Sync {
     /// Return the XDBC backend this authenticator is for.
     fn backend(&self) -> Backend;
 
+    /// Parse the authentication arguments of `config`.
+    fn parse_auth<'a>(
+        &self,
+        config: &'a AdapterConfig,
+    ) -> Result<Box<dyn AuthArgsIR + 'a>, AuthError>;
+
+    /// The printer for warnings about the profile.
+    fn warning_printer(&self) -> &dyn AuthWarningPrinter;
+
     /// Configure the XDBC database builder.
-    fn configure(&self, config: &AdapterConfig) -> Result<database::Builder, AuthError>;
+    fn configure(&self, config: &AdapterConfig) -> Result<database::Builder, AuthError> {
+        let auth_args = self.parse_auth(config)?;
+        let builder = database::Builder::new(self.backend());
+        auth_args.apply(builder, self.warning_printer())
+    }
+
+    /// Whether connecting with `config` waits on the user at the terminal. Defaults to `false`.
+    fn is_interactive_auth(&self, _config: &AdapterConfig) -> bool {
+        false
+    }
 }
 
-/// Macro used to structure the AdapterConfig -> database::Builder pipeline
-#[macro_export]
-macro_rules! auth_configure_pipeline {
-    ($self:expr, $cfg:expr, $parse_auth:path, $apply_connection_args:path) => {{
-        let authentication_args = $parse_auth($cfg, $self.warning_printer.as_ref())?;
+/// Authentication arguments (intermediate representation) parsed from a profile.
+///
+/// The intermediate representation between the profile and the ADBC options
+/// passed to the ADBC database builder.
+pub trait AuthArgsIR {
+    /// The kind of credential these arguments authenticate with.
+    fn auth_method(&self) -> AuthMethod;
 
-        let builder = database::Builder::new($self.backend());
-        let builder = authentication_args.apply(builder, $self.warning_printer.as_ref())?;
-        let builder = $apply_connection_args($cfg, builder, $self.warning_printer.as_ref())?;
-
-        Ok(builder)
-    }};
+    /// Writes the authentication arguments to the database builder.
+    fn apply(
+        self: Box<Self>,
+        builder: database::Builder,
+        warning_printer: &dyn AuthWarningPrinter,
+    ) -> Result<database::Builder, AuthError>;
 }
 
 /// Factory function to create an Auth instance based on the backend type.
@@ -88,6 +116,7 @@ pub fn auth_for_backend_with_warnings(
         Backend::Athena => Box::new(athena::AthenaAuth::new(warning_printer)),
         Backend::Exasol => Box::new(exasol::ExasolAuth::new(warning_printer)),
         Backend::Trino => unimplemented!("trino backend authentication"),
+        Backend::MotherDuck => Box::new(motherduck::MotherDuckAuth::new(warning_printer)),
         Backend::Generic { .. } => unimplemented!("generic backend authentication"),
     }
 }

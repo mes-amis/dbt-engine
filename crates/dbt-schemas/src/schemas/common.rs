@@ -19,11 +19,11 @@ use serde_with::skip_serializing_none;
 use sha2::{Digest, Sha256};
 use strum::{Display, EnumIter, EnumString};
 
-use crate::dbt_types::RelationType;
 use crate::schemas::dbt_column::{ColumnPropertiesDimensionType, Granularity};
 use crate::schemas::manifest::BigqueryPartitionConfig;
 use crate::schemas::manifest::common::SourceFileMetadata;
 use crate::schemas::semantic_layer::semantic_manifest::SemanticLayerElementConfig;
+use dbt_schemas_core::dbt_types::RelationType;
 
 use super::relations::base::ComponentName;
 use super::serde::{
@@ -31,17 +31,18 @@ use super::serde::{
     yaml_11_bool_default,
 };
 
-/// Indicates where schema metadata originates from.
+/// Where the columns of a source come from, for every node that reads it.
 ///
-/// - `Remote` (default): Schema is fetched from the remote warehouse
-/// - `Local`: Schema is derived from YAML column definitions
+/// - `Remote` (default): the table in the warehouse.
+/// - `Local`: the typed columns of the YAML of the source.
+// A model and a snapshot have SQL, and another type: `SqlSchemaOrigin`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, DbtSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum SchemaOrigin {
-    /// Schema metadata comes from the remote warehouse (default)
+    /// The columns of the table in the warehouse (default)
     #[default]
     Remote,
-    /// Schema metadata is derived from YAML column definitions
+    /// The typed columns of the YAML of the source.
     Local,
 }
 
@@ -52,6 +53,12 @@ impl SchemaOrigin {
             Self::Remote => "remote",
             Self::Local => "local",
         }
+    }
+
+    /// Whether this is the default. A node writes its origin only when it is
+    /// not, so a node that sets none serializes as before.
+    pub fn is_remote(&self) -> bool {
+        *self == Self::Remote
     }
 }
 
@@ -73,6 +80,36 @@ impl FromStr for SchemaOrigin {
                 s
             )),
         }
+    }
+}
+
+/// Where the columns of a model or of a snapshot come from, for every node
+/// that reads it.
+///
+/// - `Analysis` (default): what static analysis infers from the SQL of the
+///   node. For a snapshot and for an incremental model, the columns of the
+///   table in the warehouse are merged in when the table exists.
+/// - `Local`: the typed columns of the YAML of the node.
+// A type of its own, and not a third value of `SchemaOrigin`: a model and a
+// snapshot have SQL that is the origin of a schema, and a source does not.
+// So the config of a source does not read `analysis`, the config of a model
+// or a snapshot does not read `remote`, and the JSON schema offers neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, DbtSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SqlSchemaOrigin {
+    /// The columns that static analysis infers from the SQL of the node
+    /// (default)
+    #[default]
+    Analysis,
+    /// The typed columns of the YAML of the node.
+    Local,
+}
+
+impl SqlSchemaOrigin {
+    /// Whether this is the default. A node writes its origin only when it is
+    /// not, so a node that sets none serializes as before.
+    pub fn is_analysis(&self) -> bool {
+        *self == Self::Analysis
     }
 }
 
@@ -824,8 +861,9 @@ pub struct DbtContract {
     pub alias_types: bool,
     #[serde(default, deserialize_with = "yaml_11_bool_default")]
     pub enforced: bool,
+    // Boxed: set only on enforced contracts, and every manifest node carries a contract.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub checksum: Option<YmlValue>,
+    pub checksum: Option<Box<YmlValue>>,
 }
 
 fn default_alias_types() -> bool {
@@ -872,7 +910,7 @@ pub enum DbtUniqueKey {
     Multiple(Vec<String>),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default, DbtSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum OnSchemaChange {
     // Matches dbt-core's default: `on_schema_change: Optional[str] = "ignore"`
@@ -882,8 +920,20 @@ pub enum OnSchemaChange {
     AppendNewColumns,
     Fail,
     SyncAllColumns,
-    #[serde(other)]
-    Unknown,
+    // Projects can override `incremental_validate_on_schema_change` to accept custom values.
+    #[serde(untagged)]
+    Custom(String),
+}
+
+// The derived schema wraps the untagged custom value in an object.
+impl schemars::JsonSchema for OnSchemaChange {
+    fn schema_name() -> String {
+        "OnSchemaChange".to_string()
+    }
+
+    fn json_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+        String::json_schema(generator)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default, DbtSchema)]
@@ -1080,6 +1130,14 @@ pub fn constraint_support(
         (LakeCompute, PrimaryKey) => NotEnforced,
         (LakeCompute, Check) => NotSupported,
         (LakeCompute, Custom) => NotSupported,
+
+        // MotherDuck - follows DuckDB
+        (MotherDuck, NotNull) => Enforced,
+        (MotherDuck, ForeignKey) => Enforced,
+        (MotherDuck, Unique) => NotEnforced,
+        (MotherDuck, PrimaryKey) => NotEnforced,
+        (MotherDuck, Check) => NotSupported,
+        (MotherDuck, Custom) => NotSupported,
 
         // Fabric
         (Fabric, Check) => NotSupported,
@@ -2103,6 +2161,60 @@ impl std::fmt::Display for SchemaRefreshInterval {
     }
 }
 
+/// Settings of static analysis other than the mode, which is the `static_analysis` config,
+/// for a source.
+///
+/// Each field inherits on its own: a config that sets one field keeps the others from the
+/// less specific config.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, DbtSchema, Default)]
+pub struct StaticAnalysisConfig {
+    /// Where the columns of the source come from: `remote` (default) or `local`.
+    pub schema_origin: Option<Spanned<SchemaOrigin>>,
+}
+
+impl StaticAnalysisConfig {
+    /// The origin this config sets, without its span.
+    pub fn schema_origin(&self) -> Option<SchemaOrigin> {
+        self.schema_origin.as_deref().copied()
+    }
+}
+
+/// The origin a source resolves to from its `static_analysis_config`:
+/// `remote` when no config layer sets one.
+pub fn resolved_schema_origin(config: Option<&StaticAnalysisConfig>) -> SchemaOrigin {
+    config
+        .and_then(StaticAnalysisConfig::schema_origin)
+        .unwrap_or_default()
+}
+
+/// Settings of static analysis other than the mode, which is the `static_analysis` config,
+/// for a model and a snapshot.
+///
+/// Each field inherits on its own: a config that sets one field keeps the others from the
+/// less specific config.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, DbtSchema, Default)]
+pub struct SqlStaticAnalysisConfig {
+    /// Where the columns of the node come from: `analysis` (default) or `local`.
+    pub schema_origin: Option<Spanned<SqlSchemaOrigin>>,
+}
+
+impl SqlStaticAnalysisConfig {
+    /// The origin this config sets, without its span.
+    pub fn schema_origin(&self) -> Option<SqlSchemaOrigin> {
+        self.schema_origin.as_deref().copied()
+    }
+}
+
+/// The origin a model or a snapshot resolves to from its
+/// `static_analysis_config`: `analysis` when no config layer sets one.
+pub fn resolved_sql_schema_origin(config: Option<&SqlStaticAnalysisConfig>) -> SqlSchemaOrigin {
+    config
+        .and_then(SqlStaticAnalysisConfig::schema_origin)
+        .unwrap_or_default()
+}
+
 /// Configuration for schema synchronization behavior.
 ///
 /// This can be specified at source level (default for all tables) or
@@ -2208,6 +2320,23 @@ mod tests {
         let node_materialization = NodeMaterialization::from(&DbtMaterialization::InteractiveTable);
         assert_eq!(node_materialization, NodeMaterialization::InteractiveTable);
         assert_ne!(node_materialization, NodeMaterialization::Custom);
+    }
+
+    #[test]
+    fn on_schema_change_keeps_custom_value() {
+        let custom: OnSchemaChange =
+            serde_json::from_str("\"append_new_alter_existing_columns\"").unwrap();
+        assert_eq!(
+            custom,
+            OnSchemaChange::Custom("append_new_alter_existing_columns".to_string())
+        );
+        assert_eq!(
+            serde_json::to_string(&custom).unwrap(),
+            "\"append_new_alter_existing_columns\""
+        );
+
+        let known: OnSchemaChange = serde_json::from_str("\"sync_all_columns\"").unwrap();
+        assert_eq!(known, OnSchemaChange::SyncAllColumns);
     }
 
     #[test]

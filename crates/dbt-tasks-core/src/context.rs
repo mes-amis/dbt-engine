@@ -1,13 +1,14 @@
 use std::any::Any;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
+use crate::run_cache::run_cache_on_run_end::OnRunEndTrackedExecution;
 use crate::run_cache::run_cache_service::{
-    CachedTestExecutionResult, HeuristicClock, TelemetryDispatcher,
+    CachedTestExecutionResult, HeuristicClock, SourceFreshnessOverride, TelemetryDispatcher,
 };
 use dbt_adapter::relation::create_relation_from_node;
 use dbt_adapter::response::AdapterResponse;
@@ -25,6 +26,7 @@ use dbt_jinja_utils::phases::NodeAdapterGlobals;
 use dbt_jinja_utils::phases::compile::{
     DependencyValidationConfig, build_compile_node_context_inner,
 };
+use dbt_jinja_utils::render_trace::RenderTrace;
 use dbt_jinja_utils::utils::add_task_context;
 use dbt_schema_store::{DataStoreTrait, SchemaStoreTrait};
 use dbt_schemas::materialization_resolver::MaterializationResolver;
@@ -35,8 +37,10 @@ use dbt_schemas::schemas::{BatchResults, InternalDbtNode, InternalDbtNodeAttribu
 use dbt_schemas::state::{DbtProfile, DbtRuntimeConfig, NodeResolverTracker, ResolverState};
 use dbt_state::explain::StateExplainDevClone;
 use dbt_state::metadata_cache::RunCacheMetadataCache;
+use dbt_state::proto::query_cache::table_modified_info::DependencyKind;
 use dbt_state::service_client::SharedRunCacheServiceClient;
 use dbt_state::service_config::RunCacheServiceConfig;
+use dbt_state::table_function::TableFunctionResolutions;
 use dbt_state::telemetry::SharedEventOrder;
 use dbt_state::view_traversal::ViewDefinitionTraverser;
 use dbt_telemetry::NodeType;
@@ -45,6 +49,7 @@ use minijinja::value::OverlayMap;
 
 use crate::RunTasksArgs;
 use crate::span_manager::SpanManager;
+use crate::sql_rewriter::SqlRewriter;
 use crate::task::Task;
 use crate::test_aggregation::{GenericTestRelationships, is_data_test_static_analysis_eligible};
 use crate::unit_test_schema::UnitTestSchemaState;
@@ -58,13 +63,20 @@ use dbt_schemas::schemas::common::DbtMaterialization;
 pub struct RunCacheCtx {
     pub run_cache_metadata: Arc<RunCacheMetadataCache>,
     pub run_cache_dev_cloned_nodes: SccHashMap<String, StateExplainDevClone>,
+    /// Executions confirmed or reused this run, by node unique id, whose
+    /// targets on-run-end hooks may modify.
+    pub on_run_end_executions: SccHashMap<String, OnRunEndTrackedExecution>,
     pub run_cache_deferred_fqns: BTreeSet<String>,
     pub run_cache_service_requested: bool,
     pub run_cache_service_config: Option<RunCacheServiceConfig>,
     pub run_cache_service_client: Option<SharedRunCacheServiceClient>,
+    /// Runnable nodes dbt State makes no decision for, by the unique_id of the node that disabled state.
+    pub state_disabled_by: BTreeMap<String, String>,
     /// Run-scoped dbt State explain log file, when state config is available.
     pub state_explain_log_path: Option<PathBuf>,
     pub view_traverser: Option<Arc<ViewDefinitionTraverser>>,
+    /// Tables that table-valued function calls resolved to, for this run.
+    pub table_function_resolutions: TableFunctionResolutions,
     /// Run-start warehouse clock, set once in `run_cache_service_before_run`.
     /// When present, `confirm_run_cache_service_execution` uses it to stamp
     /// freshly-executed tables without an additional warehouse round-trip.
@@ -72,6 +84,16 @@ pub struct RunCacheCtx {
     /// Tracks the background dependency last-modified prefetch so per-node
     /// submits can observe its progress and await it on demand.
     pub prefetch: RunCachePrefetchState,
+    /// Background schema prefetch for column-aware reuse. Separate from
+    /// `prefetch` so it never delays speculative submits.
+    pub schema_prefetch: RunCachePrefetchState,
+    /// Dependency kind by `semantic_fqn`, built once (see `dependency_kinds_by_fqn`).
+    pub dependency_kinds: std::sync::OnceLock<HashMap<String, DependencyKind>>,
+    /// Targets of the selected models and snapshots, built once.
+    pub selected_target_fqns: std::sync::OnceLock<BTreeSet<String>>,
+    /// Freshness overrides of every source by `semantic_fqn`, built once (see
+    /// `source_freshness_overrides`).
+    pub source_freshness_overrides: std::sync::OnceLock<BTreeMap<String, SourceFreshnessOverride>>,
     /// Shared telemetry event order counter for monotonic ordering across
     /// state selector (compilation phase) and task execution (run phase).
     ///
@@ -166,6 +188,20 @@ pub struct RenderedNodeInfo {
     pub materialization: DbtMaterialization,
 }
 
+/// One model's Jinja provenance, retained until the invocation writes its
+/// single nested Parquet artifact.
+#[derive(Debug)]
+pub struct ModelRenderTrace {
+    pub protocol_version: u32,
+    pub dbt_version: &'static str,
+    pub invocation_id: String,
+    pub unique_id: String,
+    pub filename: PathBuf,
+    pub source_path: PathBuf,
+    pub render_stage: &'static str,
+    pub trace: RenderTrace,
+}
+
 pub struct TaskRunnerCtxInner {
     pub arg: Arc<RunTasksArgs>,
     pub worker_id: String,
@@ -180,6 +216,8 @@ pub struct TaskRunnerCtxInner {
     pub microbatch_execution_metrics: SccHashMap<String, ExecutionMetrics>,
     pub node_hashes: SccHashMap<String, String>,
     pub rendered_sql: SccHashMap<String, RenderedNodeInfo>,
+    pub render_trace_attempts: parking_lot::Mutex<HashSet<String>>,
+    pub render_traces: parking_lot::Mutex<Vec<ModelRenderTrace>>,
     pub freshness_seconds: SccHashMap<String, i64>,
     pub updates_on: SccHashMap<String, UpdatesOn>,
     pub execute: dbt_schemas::schemas::profiles::Execute,
@@ -193,6 +231,7 @@ pub struct TaskRunnerCtxInner {
     /// The run's adapter store and the adapter globals each node render takes from it.
     pub(crate) adapter_globals: NodeAdapterGlobals,
     pub sources_extractor: Arc<dyn SourcesExtractor>,
+    pub sql_rewriter: Arc<dyn SqlRewriter>,
     pub dbt_profile: Arc<DbtProfile>,
     pub runtime_config: Arc<DbtRuntimeConfig>,
     pub generic_test_relationships: GenericTestRelationships,
@@ -228,6 +267,7 @@ impl TaskRunnerCtxInner {
         execute: dbt_schemas::schemas::profiles::Execute,
         adapter_globals: NodeAdapterGlobals,
         sources_extractor: Arc<dyn SourcesExtractor>,
+        sql_rewriter: Arc<dyn SqlRewriter>,
         run_cache_ctx: RunCacheCtx,
     ) -> Self {
         let runnable_set = schedule
@@ -272,6 +312,8 @@ impl TaskRunnerCtxInner {
             microbatch_execution_metrics: SccHashMap::default(),
             node_hashes,
             rendered_sql: SccHashMap::default(),
+            render_trace_attempts: parking_lot::Mutex::new(HashSet::new()),
+            render_traces: parking_lot::Mutex::new(Vec::new()),
             freshness_seconds: SccHashMap::default(),
             updates_on: SccHashMap::default(),
             execute,
@@ -283,6 +325,7 @@ impl TaskRunnerCtxInner {
             root_project_name: resolver_state.root_project_name.clone(),
             adapter_globals,
             sources_extractor,
+            sql_rewriter,
             dbt_profile: Arc::new(resolver_state.dbt_profile.clone()),
             runtime_config: resolver_state.runtime_config.clone(),
             generic_test_relationships,
@@ -497,13 +540,42 @@ impl TaskRunnerCtx {
         )
     }
 
+    /// Whether the invocation was cancelled (Ctrl+C or `--fail-fast`), read from the token of
+    /// [`Self::adapter_for`]`(node)`. A failed lookup returns false, so the task records a normal
+    /// error.
+    pub fn is_cancelled(&self, node: &dyn InternalDbtNodeAttributes) -> bool {
+        self.adapter_for(node)
+            .is_ok_and(|adapter| adapter.cancellation_token().is_cancelled())
+    }
+
+    /// Whether a failed node stopped the run under `--fail-fast`.
+    pub fn stopped_by_fail_fast(&self) -> bool {
+        self.inner.arg.fail_fast_flag && self.inner.arg.fail_fast.has_triggered()
+    }
+
     /// One node's run-phase base context: the node's task keys and its adapter overlay
     /// layered over the run's base context.
     pub fn run_base_context(&self, node: &dyn InternalDbtNodeAttributes) -> FsResult<Value> {
+        self.node_base_context(node, self.adapter_type_for(node))
+    }
+
+    /// A compute_platform node's run base context: its own adapter's overlay, as at compile.
+    pub fn compute_platform_base_context(
+        &self,
+        node: &dyn InternalDbtNodeAttributes,
+    ) -> FsResult<Value> {
+        self.node_base_context(node, node.node_adapter())
+    }
+
+    fn node_base_context(
+        &self,
+        node: &dyn InternalDbtNodeAttributes,
+        adapter_type: AdapterType,
+    ) -> FsResult<Value> {
         let mut ctx = self.base_context_overlay();
         add_task_context(&mut ctx, node.common(), &self.thread_id);
         self.adapter_globals()
-            .insert_for_node(&mut ctx, self.adapter_type_for(node))?;
+            .insert_for_node(&mut ctx, adapter_type)?;
         Ok(Value::from(ctx))
     }
 
@@ -640,6 +712,35 @@ pub fn adapter_type_outside_compute_platform(
     }
 }
 
+/// The adapter whose warehouse holds this node's relation, for schema lookups.
+pub fn schema_warehouse_adapter_type(
+    node: &dyn InternalDbtNodeAttributes,
+    run_adapter: AdapterType,
+) -> AdapterType {
+    adapter_type_outside_compute_platform(node.node_adapter(), run_adapter)
+}
+
+/// `items` by adapter, in their order: the run adapter's group first, then the declared adapters
+/// in declaration order, then any adapter the target does not declare.
+pub fn group_by_fetch_adapter<T>(
+    items: Vec<(AdapterType, T)>,
+    run_adapter: AdapterType,
+    declared: &[AdapterType],
+) -> Vec<(AdapterType, Vec<T>)> {
+    let mut groups: Vec<(AdapterType, Vec<T>)> = std::iter::once(run_adapter)
+        .chain(declared.iter().copied().filter(|t| *t != run_adapter))
+        .map(|t| (t, Vec::new()))
+        .collect();
+    for (adapter_type, item) in items {
+        match groups.iter_mut().find(|(t, _)| *t == adapter_type) {
+            Some((_, group)) => group.push(item),
+            None => groups.push((adapter_type, vec![item])),
+        }
+    }
+    groups.retain(|(_, group)| !group.is_empty());
+    groups
+}
+
 /// Adds one batch's main-response metrics to the model's total; a batch with no response unsets it.
 pub fn record_microbatch_metrics(
     totals: &SccHashMap<String, ExecutionMetrics>,
@@ -759,6 +860,7 @@ mod execution_metrics_tests {
 #[cfg(test)]
 mod adapter_routing_tests {
     use super::*;
+    use dbt_schemas::schemas::{DbtModel, NodeBaseAttributes};
 
     #[test]
     fn adapter_type_outside_compute_platform_routes_only_lakecompute_to_the_run_adapter() {
@@ -782,5 +884,70 @@ mod adapter_routing_tests {
                 run_adapter
             );
         }
+    }
+
+    #[test]
+    fn schema_warehouse_adapter_type_is_the_nodes_adapter_except_lakecompute() {
+        let model_on = |adapter| DbtModel {
+            __base_attr__: NodeBaseAttributes {
+                adapter,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for node_adapter in [
+            AdapterType::DuckDB,
+            AdapterType::Bigquery,
+            AdapterType::Snowflake,
+        ] {
+            assert_eq!(
+                schema_warehouse_adapter_type(&model_on(node_adapter), AdapterType::Snowflake),
+                node_adapter
+            );
+        }
+        for run_adapter in [AdapterType::Snowflake, AdapterType::Bigquery] {
+            assert_eq!(
+                schema_warehouse_adapter_type(&model_on(AdapterType::LakeCompute), run_adapter),
+                run_adapter
+            );
+        }
+    }
+
+    #[test]
+    fn fetch_groups_run_the_run_adapter_first_then_declaration_order() {
+        use AdapterType::{Bigquery, DuckDB, Snowflake};
+        // One adapter: one group, the list as it was.
+        assert_eq!(
+            group_by_fetch_adapter(
+                vec![(Snowflake, "a"), (Snowflake, "b"), (Snowflake, "c")],
+                Snowflake,
+                &[Snowflake],
+            ),
+            vec![(Snowflake, vec!["a", "b", "c"])]
+        );
+        // The run adapter's group is first whatever the declaration order; each group keeps
+        // the list's order; an undeclared adapter's group is last.
+        assert_eq!(
+            group_by_fetch_adapter(
+                vec![
+                    (Bigquery, "a"),
+                    (DuckDB, "b"),
+                    (Snowflake, "c"),
+                    (DuckDB, "d")
+                ],
+                Snowflake,
+                &[DuckDB, Snowflake],
+            ),
+            vec![
+                (Snowflake, vec!["c"]),
+                (DuckDB, vec!["b", "d"]),
+                (Bigquery, vec!["a"]),
+            ]
+        );
+        // No relation for the run adapter: no group for it.
+        assert_eq!(
+            group_by_fetch_adapter(vec![(DuckDB, "a")], Snowflake, &[Snowflake, DuckDB]),
+            vec![(DuckDB, vec!["a"])]
+        );
     }
 }

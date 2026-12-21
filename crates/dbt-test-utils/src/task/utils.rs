@@ -29,8 +29,11 @@ use dbt_common::{
     tokiofs, unexpected_err,
 };
 use dbt_features::feature_stack::FeatureStack;
-use dbt_telemetry::CallTrace;
-use dbt_tracing::{SpanStartInfo, data_provider::DataProvider, layer::TelemetryMiddleware};
+use dbt_telemetry::{CallTrace, LogMessage};
+use dbt_tracing::{
+    LogRecordInfo, SeverityNumber, SpanStartInfo, data_provider::DataProvider,
+    layer::TelemetryMiddleware,
+};
 
 // Pre-compiled regex patterns for optimal performance
 static SCHEMA_PATTERN: LazyLock<Regex> =
@@ -437,6 +440,25 @@ impl TelemetryMiddleware for NoiseFilter {
         }
         Some(span)
     }
+
+    fn on_log_record(
+        &self,
+        record: LogRecordInfo,
+        _data_provider: &mut DataProvider<'_>,
+    ) -> Option<LogRecordInfo> {
+        // The ADBC driver's debug line carries its version, so every driver bump would change
+        // the goldens. A DuckDB found on the system skips the line altogether.
+        let driver_resolved = record.severity_number == SeverityNumber::Debug
+            && record
+                .attributes
+                .downcast_ref::<LogMessage>()
+                .is_some_and(|log| log.code.is_none())
+            && record.body.contains(" driver resolved: ");
+        if driver_resolved {
+            return None;
+        }
+        Some(record)
+    }
 }
 
 // Util function to execute fusion commands in tests from an already-parsed
@@ -476,6 +498,7 @@ where
         .with_warn_error_options(warn_error_options.as_ref().cloned().unwrap_or_default())
         .with_skip_fusion_only_upgrades(cli.common_args.skip_fusion_only_upgrades())
         .with_quiet(cli.common_args.get_quiet())
+        .with_usage_stats_consumer(vortex_events::run_model_consumer)
         .build();
     let tracing_config_provider = trace_config.create_config_provider();
     let (mut middlewares, consumer_layers, mut shutdown_items) =

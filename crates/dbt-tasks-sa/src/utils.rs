@@ -4,11 +4,12 @@ use std::sync::Arc;
 
 use arrow_schema::SchemaRef;
 use dbt_adapter::adapter::quote_component;
+use dbt_adapter::errors::AdapterErrorKind;
 use dbt_adapter::sql_types::TypeOpsFactory;
 use dbt_adapter::{Adapter, AdapterResult};
 use dbt_adapter::{Column, ColumnBuilder};
 use dbt_adapter_core::AdapterType;
-use dbt_common::artifact_io::write_artifact_to_file;
+use dbt_common::artifact_io::{ArtifactSerialization, write_artifact_to_file};
 use dbt_common::constants::DBT_MANIFEST_JSON;
 use dbt_common::io_args::IoArgs;
 use dbt_common::path::DbtPath;
@@ -105,7 +106,10 @@ fn update_resolved_states_manifest_with_schemas_and_compiled_sql_core(
 
         if let Some(entry) = schema_cache.get_schema_by_unique_id(unique_id) {
             let columns = update_node_columns(
-                resolved_state.adapter_type,
+                adapter_type_outside_compute_platform(
+                    model.node_adapter(),
+                    resolved_state.adapter_type,
+                ),
                 type_ops_factory,
                 &model.__common_attr__,
                 &model.__base_attr__.columns,
@@ -170,7 +174,10 @@ fn update_resolved_states_manifest_with_schemas_and_compiled_sql_core(
     for (unique_id, seed) in resolved_state.nodes.seeds.iter_mut() {
         if let Some(entry) = schema_cache.get_schema_by_unique_id(unique_id) {
             let columns = update_node_columns(
-                resolved_state.adapter_type,
+                adapter_type_outside_compute_platform(
+                    seed.node_adapter(),
+                    resolved_state.adapter_type,
+                ),
                 type_ops_factory,
                 &seed.__common_attr__,
                 &seed.__base_attr__.columns,
@@ -188,7 +195,10 @@ fn update_resolved_states_manifest_with_schemas_and_compiled_sql_core(
     for (unique_id, source) in resolved_state.nodes.sources.iter_mut() {
         if let Some(entry) = schema_cache.get_schema_by_unique_id(unique_id) {
             let columns = update_node_columns(
-                resolved_state.adapter_type,
+                adapter_type_outside_compute_platform(
+                    source.node_adapter(),
+                    resolved_state.adapter_type,
+                ),
                 type_ops_factory,
                 &source.__common_attr__,
                 &source.__base_attr__.columns,
@@ -344,7 +354,7 @@ fn update_resolved_states_manifest_with_schemas_and_compiled_sql_core(
         && arg.write_json
     {
         write_artifact_to_file(
-            dbt_manifest,
+            ArtifactSerialization::Direct(dbt_manifest),
             ArtifactType::Manifest,
             &io.out_dir,
             DBT_MANIFEST_JSON,
@@ -645,18 +655,17 @@ pub fn filter_missing_schemas(
             catalog,
             ComponentName::Database,
         );
-        match adapter.list_schemas_typed(state, &quoted_catalog) {
-            Ok(schemas_values) => {
-                let existing_schemas = BTreeSet::<String>::from_iter(
-                    schemas_values.into_iter().map(|s| s.to_lowercase()),
+        let wanted = schemas.keys().map(String::as_str).collect::<Vec<_>>();
+        match adapter.missing_schemas(state, &quoted_catalog, &wanted) {
+            Ok(missing_schemas) => {
+                missing_catalog_schemas.extend(
+                    schemas
+                        .iter()
+                        .filter(|(schema, _)| missing_schemas.contains(&schema.as_str()))
+                        .map(|(schema, unique_id)| {
+                            (catalog.clone(), schema.clone(), unique_id.clone())
+                        }),
                 );
-                missing_catalog_schemas.extend(schemas.iter().filter_map(|(schema, unique_id)| {
-                    if existing_schemas.contains(&schema.to_lowercase()) {
-                        None
-                    } else {
-                        Some((catalog.clone(), schema.clone(), unique_id.clone()))
-                    }
-                }));
             }
             // Fail fast on this Snowflake driver error,
             // this indicates that the driver times out on the http request from the server
@@ -669,6 +678,8 @@ pub fn filter_missing_schemas(
             {
                 return Err(err);
             }
+            // A cancelled run must stop here, not create every schema.
+            Err(err) if err.kind() == AdapterErrorKind::Cancelled => return Err(err),
             // Bridge couldn't run the check, so it says nothing about which
             // schemas exist; creating them all would fail the same way.
             Err(err) if err.is_bridge() => return Err(err),

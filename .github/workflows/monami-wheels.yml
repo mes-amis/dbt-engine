@@ -72,7 +72,7 @@ jobs:
           .wheel-venv/bin/pip install 'maturin>=1.0,<2.0'
           RUSTUP_TOOLCHAIN=1.96.1 .wheel-venv/bin/maturin build --release --locked \
             --target '${{ matrix.target }}' --interpreter "$python_bin" \
-            -m crates/dbt-sa-python/Cargo.toml --out target/monami-wheels
+            -m crates/dbt-wheel-oss/Cargo.toml --out target/monami-wheels
           .wheel-venv/bin/pip install target/monami-wheels/*.whl
           .wheel-venv/bin/dbt --version
           .wheel-venv/bin/python -c 'from dbt.cli.main import cli; from dbt.runner import dbtRunner'

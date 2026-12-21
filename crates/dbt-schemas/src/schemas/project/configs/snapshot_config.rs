@@ -1,4 +1,5 @@
 use crate::schemas::common::ClusterConfig;
+use crate::schemas::common::SqlStaticAnalysisConfig;
 use crate::schemas::serde::AdapterTypeOrArray;
 use crate::schemas::serde::OmissibleGrantConfig;
 use crate::schemas::serde::QueryTag;
@@ -110,6 +111,8 @@ pub struct ProjectSnapshotConfig {
     pub quoting: Option<DbtQuoting>,
     #[serde(rename = "+static_analysis")]
     pub static_analysis: Option<Spanned<StaticAnalysisKind>>,
+    #[serde(rename = "+static_analysis_config")]
+    pub static_analysis_config: Option<SqlStaticAnalysisConfig>,
     #[serde(rename = "+meta")]
     pub meta: Option<IndexMap<String, YmlValue>>,
     #[serde(rename = "+group")]
@@ -460,6 +463,7 @@ impl TypedRecursiveConfig for ProjectSnapshotConfig {
             || self.event_time.is_some()
             || self.quoting.is_some()
             || self.static_analysis.is_some()
+            || self.static_analysis_config.is_some()
             || self.meta.is_some()
             || self.group.is_some()
             || self.quote_columns.is_some()
@@ -604,6 +608,8 @@ pub struct SnapshotConfig {
     pub quoting: Option<DbtQuoting>,
     #[resolved(promote, expect = "static_analysis set by apply_resolve_defaults")]
     pub static_analysis: Option<Spanned<StaticAnalysisKind>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub static_analysis_config: Option<SqlStaticAnalysisConfig>,
     pub meta: Option<IndexMap<String, YmlValue>>,
     pub group: Option<String>,
     #[serde(default, deserialize_with = "bool_or_string_bool")]
@@ -766,6 +772,7 @@ impl From<ProjectSnapshotConfig> for SnapshotConfig {
             event_time: config.event_time,
             quoting: config.quoting,
             static_analysis: config.static_analysis,
+            static_analysis_config: config.static_analysis_config,
             meta: config.meta,
             group: config.group,
             quote_columns: config.quote_columns,
@@ -952,6 +959,7 @@ impl From<SnapshotConfig> for ProjectSnapshotConfig {
             event_time: config.event_time,
             quoting: config.quoting,
             static_analysis: config.static_analysis,
+            static_analysis_config: config.static_analysis_config,
             meta: config.meta,
             group: config.group,
             quote_columns: config.quote_columns,
@@ -1405,6 +1413,8 @@ __warehouse_specific_config__: {}
                 execute_hooks_on_any_reuse: None,
                 compare_unrendered_code: None,
                 ignore_external_modifications: None,
+                compare_selected_columns: None,
+                enabled: None,
             }),
             ..Default::default()
         };
@@ -1434,6 +1444,8 @@ __warehouse_specific_config__: {}
                 execute_hooks_on_any_reuse: None,
                 compare_unrendered_code: None,
                 ignore_external_modifications: None,
+                compare_selected_columns: Some(true),
+                enabled: None,
             }),
             ..Default::default()
         };
@@ -1446,6 +1458,8 @@ __warehouse_specific_config__: {}
                 execute_hooks_on_any_reuse: None,
                 compare_unrendered_code: None,
                 ignore_external_modifications: None,
+                compare_selected_columns: None,
+                enabled: None,
             }),
             ..Default::default()
         };
@@ -1455,6 +1469,26 @@ __warehouse_specific_config__: {}
         assert_eq!(state.require_fresh_data_from, Some(UpdatesOn::All));
         assert_eq!(state.evaluate_volatile_sql, Some(true));
         assert_eq!(state.pre_clone, Some(StatePreClone::IfMissing));
+        assert_eq!(state.compare_selected_columns, Some(true));
+
+        // A child's explicit `false` overrides the parent's `true`.
+        let mut child = SnapshotConfig {
+            state: Some(ModelState {
+                lag_tolerance: None,
+                require_fresh_data_from: None,
+                evaluate_volatile_sql: None,
+                pre_clone: None,
+                execute_hooks_on_any_reuse: None,
+                compare_unrendered_code: None,
+                ignore_external_modifications: None,
+                compare_selected_columns: Some(false),
+                enabled: None,
+            }),
+            ..Default::default()
+        };
+        child.default_to(&parent);
+        let state = child.state.expect("state should survive the merge");
+        assert_eq!(state.compare_selected_columns, Some(false));
     }
 
     /// `+adapter` names an adapter *type*, so the value is typed rather than a

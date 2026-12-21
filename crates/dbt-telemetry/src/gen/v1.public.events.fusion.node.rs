@@ -173,6 +173,15 @@ pub struct NodeAdapterResponse {
         ::prost::alloc::string::String,
         AdapterResponseValue,
     >,
+    /// BigQuery: bytes the job processed. Unset for other adapters.
+    #[prost(int64, optional, tag = "4")]
+    pub bytes_processed: ::core::option::Option<i64>,
+    /// BigQuery: bytes the job was billed for. Unset for other adapters.
+    #[prost(int64, optional, tag = "5")]
+    pub bytes_billed: ::core::option::Option<i64>,
+    /// BigQuery: slot milliseconds the job used. Unset for other adapters.
+    #[prost(int64, optional, tag = "6")]
+    pub slot_ms: ::core::option::Option<i64>,
 }
 impl ::dbt_tracing::StaticName for NodeAdapterResponse {
     const FULL_NAME: &'static str = "v1.public.events.fusion.node.NodeAdapterResponse";
@@ -438,6 +447,78 @@ pub struct NodeEvaluated {
     /// catalogs.yml, or the name is not found.
     #[prost(string, optional, tag = "46")]
     pub catalog_type: ::core::option::Option<::prost::alloc::string::String>,
+    /// Group the node belongs to. Only set for the node types that can have one (models, tests
+    /// and functions), and only when the node has one.
+    #[prost(string, optional, tag = "47")]
+    pub group: ::core::option::Option<::prost::alloc::string::String>,
+    /// Adapter type this node runs on (e.g. "snowflake"): its `+adapter` config if
+    /// it sets one, else the target's adapter type.
+    #[prost(string, optional, tag = "48")]
+    pub adapter: ::core::option::Option<::prost::alloc::string::String>,
+    /// Incremental strategy configured on the model (e.g. "merge").
+    /// Only set for models, and only when the model sets one.
+    #[prost(string, optional, tag = "49")]
+    pub incremental_strategy: ::core::option::Option<::prost::alloc::string::String>,
+    /// Strategy configured on the snapshot (e.g. "timestamp").
+    /// Only set for snapshots, and only when the snapshot sets one.
+    #[prost(string, optional, tag = "50")]
+    pub snapshot_strategy: ::core::option::Option<::prost::alloc::string::String>,
+    /// Language the node's code is written in.
+    /// Unset when the node has no language, e.g. seeds and sources.
+    #[prost(enumeration = "NodeLanguage", optional, tag = "51")]
+    #[cfg_attr(
+        any(test, feature = "test-utils"),
+        dummy(expr = "Some(::fake::Fake::fake::<NodeLanguage>(&::fake::Faker) as i32)")
+    )]
+    pub language: ::core::option::Option<i32>,
+    /// Whether the model's contract is enforced. Only set for models;
+    /// a model without a contract is not enforced.
+    #[prost(bool, optional, tag = "52")]
+    pub contract_enforced: ::core::option::Option<bool>,
+    /// Access level of the node. Only set for models and functions.
+    #[prost(enumeration = "NodeAccess", optional, tag = "53")]
+    #[cfg_attr(
+        any(test, feature = "test-utils"),
+        dummy(expr = "Some(::fake::Fake::fake::<NodeAccess>(&::fake::Faker) as i32)")
+    )]
+    pub access: ::core::option::Option<i32>,
+    /// Whether the model has a version. Only set for models.
+    #[prost(bool, optional, tag = "54")]
+    pub versioned: ::core::option::Option<bool>,
+    /// Table format configured on the model (e.g. "iceberg").
+    /// Only set for models, and only when the model sets one.
+    #[prost(string, optional, tag = "55")]
+    pub table_format: ::core::option::Option<::prost::alloc::string::String>,
+    /// Catalog the model is written to. Only set for models, and only when
+    /// the model sets one.
+    #[prost(string, optional, tag = "56")]
+    pub catalog_name: ::core::option::Option<::prost::alloc::string::String>,
+    /// Static analysis level the node runs with. It can differ from the level the
+    /// node configures because of its upstream nodes.
+    #[prost(enumeration = "NodeStaticAnalysis", optional, tag = "57")]
+    #[cfg_attr(
+        any(test, feature = "test-utils"),
+        dummy(
+            expr = "Some(::fake::Fake::fake::<NodeStaticAnalysis>(&::fake::Faker) as i32)"
+        )
+    )]
+    pub static_analysis: ::core::option::Option<i32>,
+    /// Whether a data test stores its failing rows: its `store_failures` config,
+    /// else `--store-failures`. Only set for data tests.
+    #[prost(bool, optional, tag = "58")]
+    pub store_failures: ::core::option::Option<bool>,
+    /// Whether a model has a model-level or column-level constraint. Only set for
+    /// models.
+    #[prost(bool, optional, tag = "59")]
+    pub has_constraints: ::core::option::Option<bool>,
+    /// Whether the node refs a public model of an upstream project. A ref to a
+    /// model in an installed package does not count.
+    #[prost(bool, optional, tag = "60")]
+    pub has_cross_project_ref: ::core::option::Option<bool>,
+    /// Whether the node depends on a node that `--defer` resolved from the state
+    /// manifest.
+    #[prost(bool, optional, tag = "61")]
+    pub has_deferred_ref: ::core::option::Option<bool>,
     /// Node type specific details (e.g. test fail counts, cache use reasons).
     #[prost(oneof = "node_evaluated::NodeOutcomeDetail", tags = "30, 31, 32, 33, 34")]
     pub node_outcome_detail: ::core::option::Option<node_evaluated::NodeOutcomeDetail>,
@@ -619,8 +700,8 @@ pub struct NodeProcessed {
     /// Mirrors dbt core's `num_nodes`.
     #[prost(uint32, optional, tag = "47")]
     pub node_count_total: ::core::option::Option<u32>,
-    /// Adapter type this node runs on (e.g. "snowflake"). Only set when the
-    /// project can run nodes on more than one adapter.
+    /// Adapter type this node runs on (e.g. "snowflake"): its `+adapter` config if
+    /// it sets one, else the target's adapter type.
     #[prost(string, optional, tag = "48")]
     pub adapter: ::core::option::Option<::prost::alloc::string::String>,
     /// If node_type == NODE_TYPE_EXPERIMENTAL, the kind of node the experimental added
@@ -684,6 +765,11 @@ pub struct NodeProcessed {
     /// the model sets one.
     #[prost(string, optional, tag = "60")]
     pub catalog_name: ::core::option::Option<::prost::alloc::string::String>,
+    /// Whether `adapter` is the adapter type of the profile's default output.
+    /// Only set by run and build, and only when the project can run nodes on
+    /// more than one adapter.
+    #[prost(bool, optional, tag = "61")]
+    pub on_default_adapter: ::core::option::Option<bool>,
     /// Node type specific details (e.g. test fail counts, cache use reasons).
     #[prost(oneof = "node_processed::NodeOutcomeDetail", tags = "30, 31, 32, 33, 34")]
     pub node_outcome_detail: ::core::option::Option<node_processed::NodeOutcomeDetail>,
@@ -938,6 +1024,8 @@ pub enum NodeSkipReason {
     NoOp = 4,
     /// Current evaluation phase skipped for this node due to previous phase outcome.
     PhaseSkipped = 5,
+    /// Skipped because another node failed under `--fail-fast`, which stops the whole run.
+    FailFast = 6,
 }
 impl NodeSkipReason {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -952,6 +1040,7 @@ impl NodeSkipReason {
             Self::PhaseDisabled => "NODE_SKIP_REASON_PHASE_DISABLED",
             Self::NoOp => "NODE_SKIP_REASON_NO_OP",
             Self::PhaseSkipped => "NODE_SKIP_REASON_PHASE_SKIPPED",
+            Self::FailFast => "NODE_SKIP_REASON_FAIL_FAST",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -963,6 +1052,7 @@ impl NodeSkipReason {
             "NODE_SKIP_REASON_PHASE_DISABLED" => Some(Self::PhaseDisabled),
             "NODE_SKIP_REASON_NO_OP" => Some(Self::NoOp),
             "NODE_SKIP_REASON_PHASE_SKIPPED" => Some(Self::PhaseSkipped),
+            "NODE_SKIP_REASON_FAIL_FAST" => Some(Self::FailFast),
             _ => None,
         }
     }
@@ -1045,6 +1135,45 @@ impl NodeAccess {
             "NODE_ACCESS_PRIVATE" => Some(Self::Private),
             "NODE_ACCESS_PROTECTED" => Some(Self::Protected),
             "NODE_ACCESS_PUBLIC" => Some(Self::Public),
+            _ => None,
+        }
+    }
+}
+/// Static analysis level a node runs with.
+#[cfg_attr(any(test, feature = "test-utils"), derive(::fake::Dummy))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum NodeStaticAnalysis {
+    Unspecified = 0,
+    Off = 1,
+    Baseline = 2,
+    /// Strict analysis. Also the deprecated `on` setting.
+    Strict = 3,
+    /// The deprecated `unsafe` setting.
+    Unsafe = 4,
+}
+impl NodeStaticAnalysis {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "NODE_STATIC_ANALYSIS_UNSPECIFIED",
+            Self::Off => "NODE_STATIC_ANALYSIS_OFF",
+            Self::Baseline => "NODE_STATIC_ANALYSIS_BASELINE",
+            Self::Strict => "NODE_STATIC_ANALYSIS_STRICT",
+            Self::Unsafe => "NODE_STATIC_ANALYSIS_UNSAFE",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "NODE_STATIC_ANALYSIS_UNSPECIFIED" => Some(Self::Unspecified),
+            "NODE_STATIC_ANALYSIS_OFF" => Some(Self::Off),
+            "NODE_STATIC_ANALYSIS_BASELINE" => Some(Self::Baseline),
+            "NODE_STATIC_ANALYSIS_STRICT" => Some(Self::Strict),
+            "NODE_STATIC_ANALYSIS_UNSAFE" => Some(Self::Unsafe),
             _ => None,
         }
     }

@@ -47,6 +47,7 @@ pub mod bigquery;
 pub mod clickhouse;
 pub mod databricks;
 pub mod lake_compute;
+pub mod motherduck;
 pub mod redshift;
 pub mod salesforce;
 pub mod snowflake;
@@ -71,17 +72,17 @@ pub fn str_from_sqlstate(sqlstate: &[c_char; 5]) -> &str {
     res.unwrap_or("")
 }
 
-pub const SNOWFLAKE_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.21.23";
+pub const SNOWFLAKE_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.21.30";
 /// Legacy driver built from `dbt-labs/arrow-adbc` repository
 pub const BIGQUERY_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.21.29";
 /// Built from `dbt-labs/bigquery-adbc repository
 pub const BIGQUERY_FOUNDRY_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.1.16";
-pub const POSTGRES_DRIVER_VERSION: &str = "0.21.0+dbt0.21.0";
-pub const DATABRICKS_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.21.15";
+pub const POSTGRES_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.21.1";
+pub const DATABRICKS_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.21.16";
 pub const REDSHIFT_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.18.11";
-pub const DUCKDB_DRIVER_VERSION: &str = "1.5.4";
-pub const DUCKDB_EXTENDED_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.0.42";
-pub const LAKE_COMPUTE_DRIVER_VERSION: &str = "0.4.0+dbt0.1.16.gce336c2";
+pub const DUCKDB_DRIVER_VERSION: &str = "2.0.1";
+pub const DUCKDB_EXTENDED_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.0.52";
+pub const LAKE_COMPUTE_DRIVER_VERSION: &str = "0.4.0+dbt0.1.18.g00485c3";
 pub const CLICKHOUSE_DRIVER_VERSION: &str = "0.1.2";
 pub const SALESFORCE_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.22.1";
 pub const SPARK_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.1.4";

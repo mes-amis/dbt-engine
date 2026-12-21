@@ -13,7 +13,7 @@ use dbt_adapter_core::AdapterType;
 use dbt_common::AdapterResult;
 use dbt_schemas::schemas::dbt_catalogs::{CatalogSpecView, CatalogType, DbtCatalogsView};
 
-use dbt_adapter_sql::ident::escape_string_literal;
+use dbt_adapter_sql::literal::escape_string_literal;
 
 use super::{CatalogSpecDuckDbExt, DuckDbAttachKind, duckdb_attaches_via};
 use crate::errors::{AdapterError, AdapterErrorKind};
@@ -204,6 +204,18 @@ fn build_duckdb_iceberg_rest_attach_stmt(
             opts.push(format!(
                 "{sql_key} '{}'",
                 escape_string_literal(val, AdapterType::DuckDB)
+            ));
+        }
+    }
+    // DuckDB 2.0+ (https://github.com/duckdb/duckdb-iceberg/pull/1368):
+    // dbt_catalogs validates enum strings trimmed & case-insensitively, while
+    // duckdb-iceberg checks exact trimmed values ('lazy' | 'eager').
+    if let Some(table_resolution) = duckdb_get_str(duckdb, "table_resolution") {
+        let normalized = table_resolution.trim().to_ascii_lowercase();
+        if !normalized.is_empty() {
+            opts.push(format!(
+                "TABLE_RESOLUTION '{}'",
+                escape_string_literal(&normalized, AdapterType::DuckDB)
             ));
         }
     }

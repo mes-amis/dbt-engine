@@ -1,12 +1,13 @@
 use crate::{
-    tracing::dbt_convert::log_level_filter_to_tracing,
+    static_analysis::adapter_disables_static_analysis,
+    tracing::{dbt_convert::log_level_filter_to_tracing, dbt_emit::emit_debug_log_message},
     warn_error_options::{WarnErrorOptions, project_flags_get_value},
 };
 use clap::{
     ValueEnum,
     builder::{BoolishValueParser, TypedValueParser},
 };
-use dbt_adapter_core::{AdapterType, STATIC_ANALYSIS_SUPPORTED_ADAPTERS};
+use dbt_adapter_core::AdapterType;
 use dbt_base::{HashMap, HashSet};
 use dbt_telemetry::NodeType;
 use dbt_yaml::{JsonSchema, Value};
@@ -309,6 +310,18 @@ impl FsCommand {
             self,
             FsCommand::Compile | FsCommand::Check | FsCommand::Build | FsCommand::Run
         )
+    }
+
+    /// Whether this command executes the SQL of the nodes that it renders. False only for the
+    /// commands whose task graph stops after render and analyze; true for every other command.
+    pub fn executes_node_sql(&self) -> bool {
+        Self::name_executes_node_sql(self.as_str())
+    }
+
+    /// [`Self::executes_node_sql`] of the command whose [`Self::as_str`] is `name`, as Jinja
+    /// sees it in `flags.WHICH`.
+    pub fn name_executes_node_sql(name: &str) -> bool {
+        !matches!(name, "compile" | "check" | "lineage")
     }
 }
 
@@ -701,12 +714,19 @@ pub struct EvalArgs {
     pub metadata_dir: Option<PathBuf>,
     /// Write the dbt information schema to target/info_schema/ (implies write_metadata)
     pub generate_info_schema: bool,
+    /// True when `generate_info_schema` came from a command's default rather than from the
+    /// command line. Same role as `write_index_implied`: suppresses advisories naming flags
+    /// the user never passed.
+    pub generate_info_schema_implied: bool,
     /// Directory for information schema parquet output (default: <target>/info_schema/)
     pub info_schema_dir: Option<PathBuf>,
     /// Whether to skip creating generic tests
     pub skip_creating_generic_tests: bool,
     /// Compute and write column-level lineage into compile/cll parquet (requires --write-metadata and --static-analysis strict)
     pub write_lineage: bool,
+    /// True when `write_lineage` came from the information schema default rather than from the
+    /// command line. Same role as `generate_info_schema_implied`.
+    pub write_lineage_implied: bool,
     /// Positional check names from `dbt check <name>...`. Empty means every check.
     ///
     /// A filter on which checks run, not a node selection: the parse-time gate still
@@ -763,16 +783,21 @@ impl EvalArgsBuilder {
 }
 
 impl EvalArgsBuilder {
-    /// Configure additional arguments
+    /// Configure additional arguments. A multi-adapter run skips the default adapter's
+    /// `static_analysis` gate: each node's adapter decides.
     pub fn with_additional(
         self,
         target: String,
         threads: Option<usize>,
         adapter_type: AdapterType,
+        multi_adapter: bool,
     ) -> Self {
-        self.with_target(target)
-            .with_threads(threads)
-            .disable_static_analysis_if_not_supported(adapter_type)
+        let builder = self.with_target(target).with_threads(threads);
+        if multi_adapter {
+            builder
+        } else {
+            builder.disable_static_analysis_if_not_supported(adapter_type)
+        }
     }
 
     fn with_target(mut self, target: String) -> Self {
@@ -799,30 +824,16 @@ impl EvalArgsBuilder {
         self
     }
 
-    /// Disable the static analysis for a specific adapter if the relevant dialect is unsupported.
-    /// Otherwise, it's a noop
+    /// Sets `static_analysis` off when the default adapter `adapter_type` has no static analysis.
+    /// Otherwise, it's a noop.
     pub fn disable_static_analysis_if_not_supported(mut self, adapter_type: AdapterType) -> Self {
-        let supported = STATIC_ANALYSIS_SUPPORTED_ADAPTERS.contains(&adapter_type);
-
-        // FIXME(serramatutu): there is a bug in Postgres' frontend parser that makes
-        // all our recordings invalid if enable it, but we can't disable it otherwise
-        // the recordings will break too. This line should be removed when we fix the
-        // following for Postgres:
-        // dbt1058: Column 'id' in node 'model.test.a' has a type mismatch. Overriding
-        // 'int' with 'integer'.
-        let skip = adapter_type == AdapterType::Postgres;
-
-        if !supported && !skip {
-            #[cfg(debug_assertions)]
-            {
-                println!(
-                    "debug:warning=static analysis for adapter: {:?} is disabled",
-                    adapter_type
-                );
-            }
+        if adapter_disables_static_analysis(adapter_type) {
+            emit_debug_log_message(format!(
+                "Static analysis is off for nodes on the default adapter '{adapter_type}', which \
+                 it does not support"
+            ));
             self.args.static_analysis = Some(StaticAnalysisKind::Off);
         }
-
         self
     }
 
@@ -965,7 +976,7 @@ pub enum ClapResourceType {
     SavedQuery,
     Check,
     Exposure,
-    /// Nodes added by experimentals.
+    /// Nodes of the kinds that features add.
     Experimental,
     All,
     /// Selects the resource types a command uses when no filter is given.
@@ -1473,6 +1484,8 @@ pub enum StaticAnalysisOffReason {
     /// `RunResultOutput` deserializes this field, so a `run_results.json`
     /// written by an older Fusion must still parse (e.g. `dbt retry`).
     CustomMaterialization,
+    /// The node's adapter has no static analysis.
+    UnsupportedAdapter,
 }
 
 impl FromStr for StaticAnalysisKind {
@@ -1535,6 +1548,7 @@ pub enum OptimizeTestsOptions {
 
 pub const SKIP_REDUNDANT_TESTS_ENV: &str = "DBT_ENGINE_SKIP_REDUNDANT_TESTS";
 pub const BATCH_TESTS_ENV: &str = "DBT_ENGINE_BATCH_TESTS";
+pub const MANAGE_STATE_ENV: &str = "DBT_ENGINE_MANAGE_STATE";
 
 pub fn optimize_test_defaults_from_project_flags(
     project_flags: Option<&Value>,
@@ -1671,39 +1685,23 @@ pub fn env_path(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Opts in to selecting the adapter a node runs on: the `+adapter` config and `--adapter`.
+/// Opts in to selecting the adapter a node runs on: the `+adapter` config and `--adapter`. The
+/// environment variable of the `multi_adapter` flag.
 pub const MULTI_ADAPTER_ENV: &str = "DBT_ENGINE_EXPERIMENTAL_MULTI_ADAPTER";
 
 /// Opts in to `+compute: local` (or its `sidecar` spelling) on an individual unit test. The
-/// run-wide `--compute` flag is a separate, older knob and is not covered by this gate.
+/// run-wide `--compute` flag is a separate, older knob and is not covered by this gate. The
+/// environment variable of the `local_unit_tests` flag.
 pub const LOCAL_UNIT_TESTS_ENV: &str = "DBT_ENGINE_EXPERIMENTAL_LOCAL_UNIT_TESTS";
-
-/// Whether an experimental feature's opt-in environment variable is set. Unset or malformed
-/// reads as off; a malformed value also warns.
-///
-/// Names passed here must be registered in `USED_ENGINE_ENV_VARS` (`dbt-main/src/vars.rs`),
-/// or `validate_engine_env_vars` rejects them at startup.
-fn experimental_gate_enabled(name: &str) -> bool {
-    match env_flag_enabled(name) {
-        Ok(enabled) => enabled,
-        Err(e) => {
-            crate::tracing::dbt_emit::emit_warn_log_message(
-                crate::ErrorCode::InvalidConfig,
-                e.to_string(),
-            );
-            false
-        }
-    }
-}
 
 /// Whether multi-adapter support is opted in to. See [`MULTI_ADAPTER_ENV`].
 pub fn multi_adapter_enabled() -> bool {
-    experimental_gate_enabled(MULTI_ADAPTER_ENV)
+    dbt_flags::MULTI_ADAPTER.enabled()
 }
 
 /// Whether per-unit-test local execution is opted in to. See [`LOCAL_UNIT_TESTS_ENV`].
 pub fn local_unit_tests_enabled() -> bool {
-    experimental_gate_enabled(LOCAL_UNIT_TESTS_ENV)
+    dbt_flags::LOCAL_UNIT_TESTS.enabled()
 }
 
 pub const LATEST_VERSION_POINTER_ENABLED_BY_DEFAULT_ENV: &str =
@@ -1711,7 +1709,7 @@ pub const LATEST_VERSION_POINTER_ENABLED_BY_DEFAULT_ENV: &str =
 
 pub fn resolve_latest_version_pointer_enabled_by_default(project_flags: Option<&Value>) -> bool {
     dbt_flags::LATEST_VERSION_POINTER_ENABLED_BY_DEFAULT
-        .resolve_with_project(&project_flag_bool(project_flags))
+        .resolve_with_project(&project_flag_lookup(project_flags))
         .value
 }
 
@@ -1739,7 +1737,7 @@ pub fn resolve_require_ref_searches_node_package_before_root(
     project_flags: Option<&Value>,
 ) -> bool {
     dbt_flags::REQUIRE_REF_SEARCHES_NODE_PACKAGE_BEFORE_ROOT
-        .resolve_with_project(&project_flag_bool(project_flags))
+        .resolve_with_project(&project_flag_lookup(project_flags))
         .value
 }
 
@@ -1755,13 +1753,41 @@ fn resolve_require_ref_searches_node_package_before_root_with_env_lookup(
     )
 }
 
-/// Reads a boolean from the root project's `flags:` block, for
-/// [`dbt_flags::FlagDef::resolve_with_project`].
-pub fn project_flag_bool(project_flags: Option<&Value>) -> impl Fn(&str) -> Option<bool> + '_ {
-    move |name| {
-        project_flags
+/// The root project's `flags:` block, for [`dbt_flags::FlagDef::resolve_with_project`].
+pub fn project_flag_lookup(project_flags: Option<&Value>) -> impl dbt_flags::ProjectFlags + '_ {
+    RootProjectFlags(project_flags)
+}
+
+struct RootProjectFlags<'a>(Option<&'a Value>);
+
+impl dbt_flags::ProjectFlags for RootProjectFlags<'_> {
+    fn value(&self, name: &str) -> Option<bool> {
+        self.0
             .and_then(|flags| project_flags_get_value(flags, name))
             .and_then(Value::as_bool)
+    }
+
+    fn beta_features(&self, visit: &mut dyn FnMut(&str, Option<bool>)) {
+        match self
+            .0
+            .and_then(|flags| project_flags_get_value(flags, "beta_features"))
+        {
+            Some(Value::Mapping(features, _)) => {
+                for (name, value) in features.iter() {
+                    if let Some(name) = name.as_str() {
+                        visit(name, value.as_bool());
+                    }
+                }
+            }
+            // A list of names sets nothing: each is reported as an entry without a boolean.
+            Some(Value::Sequence(names, _)) => {
+                names
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .for_each(|name| visit(name, None));
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1773,12 +1799,12 @@ fn resolve_flag_with_env_lookup(
     project_flags: Option<&Value>,
     get_env: impl Fn(&str) -> Option<OsString>,
 ) -> bool {
-    let env: Vec<(&str, OsString)> = def
+    let env: Vec<(String, OsString)> = def
         .legacy_env
         .iter()
-        .copied()
-        .chain([dbt_flags::FEATURES_ENV])
-        .filter_map(|name| get_env(name).map(|value| (name, value)))
+        .map(|name| (*name).to_string())
+        .chain([def.env_var()])
+        .filter_map(|name| get_env(&name).map(|value| (name, value)))
         .collect();
     dbt_flags::FlagSnapshot::builder()
         .env_lookup(move |name| {
@@ -1786,7 +1812,7 @@ fn resolve_flag_with_env_lookup(
                 .find_map(|(key, value)| (*key == name).then(|| value.clone()))
         })
         .build()
-        .resolve(def, &project_flag_bool(project_flags))
+        .resolve(def, &project_flag_lookup(project_flags))
         .value
 }
 
@@ -2002,6 +2028,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_command_with_no_task_graph_executes_node_sql() {
+        for command in [FsCommand::Clone, FsCommand::Extension("compare")] {
+            assert!(command.executes_node_sql(), "{}", command.as_str());
+        }
+    }
+
+    #[test]
     fn clap_resource_type_exposure_maps_to_node_type() {
         assert_eq!(ClapResourceType::Exposure.to_string(), "exposure");
         assert_eq!(
@@ -2153,21 +2186,63 @@ mod tests {
     }
 
     #[test]
-    fn behavior_flags_can_be_set_through_the_features_env() {
+    fn experimental_gate_env_vars_are_the_variables_of_their_flags() {
+        assert_eq!(dbt_flags::MULTI_ADAPTER.env_var(), MULTI_ADAPTER_ENV);
+        assert_eq!(dbt_flags::LOCAL_UNIT_TESTS.env_var(), LOCAL_UNIT_TESTS_ENV);
+    }
+
+    #[test]
+    fn behavior_flags_can_be_set_through_their_own_env_var() {
         assert!(!require_ref_searches_node_package_before_root_with_env(
             None,
             &[(
-                dbt_flags::FEATURES_ENV,
-                "require_ref_searches_node_package_before_root=false"
+                "DBT_ENGINE_EXPERIMENTAL_REQUIRE_REF_SEARCHES_NODE_PACKAGE_BEFORE_ROOT",
+                "false"
             )]
         ));
         assert!(latest_version_pointer_with_env(
             Some("latest_version_pointer_enabled_by_default: false\n"),
             &[(
-                dbt_flags::FEATURES_ENV,
-                "latest_version_pointer_enabled_by_default"
+                "DBT_ENGINE_EXPERIMENTAL_LATEST_VERSION_POINTER_ENABLED_BY_DEFAULT",
+                "1"
             )]
         ));
+    }
+
+    #[test]
+    fn beta_features_are_read_from_the_project_flags_mapping() {
+        use dbt_flags::ProjectFlags as _;
+
+        fn entries(flags: Option<&Value>) -> Vec<(String, Option<bool>)> {
+            let mut entries = Vec::new();
+            project_flag_lookup(flags)
+                .beta_features(&mut |name, value| entries.push((name.to_string(), value)));
+            entries
+        }
+
+        let flags = dbt_yaml::from_str::<Value>(
+            "metricflow_v2: true\nbeta_features:\n  first: true\n  second: false\n  third: 3\n",
+        )
+        .unwrap();
+        assert_eq!(
+            entries(Some(&flags)),
+            [
+                ("first".to_string(), Some(true)),
+                ("second".to_string(), Some(false)),
+                ("third".to_string(), None),
+            ]
+        );
+        let project = project_flag_lookup(Some(&flags));
+        assert_eq!(project.value("metricflow_v2"), Some(true));
+        assert_eq!(project.value("beta_features"), None);
+
+        // A list sets nothing: its names are entries without a boolean.
+        let list = dbt_yaml::from_str::<Value>("beta_features: [first, second]\n").unwrap();
+        assert_eq!(
+            entries(Some(&list)),
+            [("first".to_string(), None), ("second".to_string(), None)]
+        );
+        assert!(entries(None).is_empty());
     }
 
     #[test]

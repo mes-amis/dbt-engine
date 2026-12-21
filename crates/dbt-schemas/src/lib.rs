@@ -1,12 +1,13 @@
+// Lets the derives of `dbt-proc-macros` name this crate by the same path here and in the crates
+// that depend on it.
+extern crate self as dbt_schemas;
+
 // `DbtProfile::adapters` is a public `IndexMap`, so downstream crates need to be
 // able to name it to construct a profile without taking an `indexmap` dependency
 // of their own.
 pub use indexmap::IndexMap;
 
-pub mod constants;
-pub mod dbt_types;
 pub mod dbt_utils;
-pub mod filter;
 pub mod jinja_node;
 pub mod man;
 pub mod materialization_resolver;
@@ -30,7 +31,6 @@ pub mod schemas {
         DeprecatedTargetFileSize, DeprecatedWriteIntegrationView, deprecated_validate_catalogs,
     };
     pub mod macros;
-    pub mod packages;
     mod prev_state;
     pub mod profiles;
     pub mod ref_and_source;
@@ -40,26 +40,24 @@ pub mod schemas {
     pub mod selectors;
     pub mod serde;
     mod sources;
-    pub mod user_settings;
     pub use prev_state::{
         ModificationType, OnManifestLoadFailure, StateArtifacts, config_excluded_keys,
     };
     pub use run_results::{
-        BatchResults, ContextRunResult, DbtCommandExecutionArtifacts, InvocationFacts, Preview,
-        RunResultOutput, RunResultsArgs, RunResultsArtifact, RunResultsMetadata, TimingInfo,
+        BatchResults, ContextRunResult, DbtCommandExecutionArtifacts, InvocationFacts,
+        MetadataFlags, Preview, RunResultOutput, RunResultsArgs, RunResultsArtifact,
+        RunResultsMetadata, TimingInfo,
     };
-    pub use user_settings::UserSettings;
 
     pub mod nodes;
     pub use nodes::{
         AbsorbedOverload, AdapterAttr, CommonAttributes, DbtAnalysis, DbtAnalysisAttr, DbtCheck,
-        DbtCheckAttr, DbtExperimentalNode, DbtExperimentalNodeAttr, DbtExposure, DbtExposureAttr,
-        DbtFunction, DbtFunctionAttr, DbtModel, DbtModelAttr, DbtSeed, DbtSeedAttr, DbtSnapshot,
-        DbtSnapshotAttr, DbtSource, DbtSourceAttr, DbtTest, DbtTestAttr, DbtUnitTest,
-        DbtUnitTestAttr, ExperimentalData, ExposureType, InternalDbtNode,
-        InternalDbtNodeAttributes, InternalDbtNodeWrapper, IntrospectionKind, NodeBaseAttributes,
-        NodePathKind, Nodes, TestMetadata, TimeSpine, TimeSpinePrimaryColumn,
-        deserialize_empty_string_as_none, serialize_none_as_empty_string,
+        DbtCheckAttr, DbtExposure, DbtExposureAttr, DbtFunction, DbtFunctionAttr, DbtModel,
+        DbtModelAttr, DbtSeed, DbtSeedAttr, DbtSnapshot, DbtSnapshotAttr, DbtSource, DbtSourceAttr,
+        DbtTest, DbtTestAttr, DbtUnitTest, DbtUnitTestAttr, ExposureType, InjectedNode,
+        InjectedNodeType, InternalDbtNode, InternalDbtNodeAttributes, InternalDbtNodeWrapper,
+        IntrospectionKind, NodeBaseAttributes, NodePathKind, Nodes, TestMetadata, TimeSpine,
+        TimeSpinePrimaryColumn, deserialize_empty_string_as_none, serialize_none_as_empty_string,
     };
 
     pub use sources::{FreshnessResultsArtifact, FreshnessResultsMetadata, FreshnessResultsNode};
@@ -84,9 +82,7 @@ pub mod schemas {
         mod manifest_nodes;
         pub mod metric;
         mod operation;
-        pub mod postgres;
         pub mod saved_query;
-        mod selector;
         pub mod semantic_model;
 
         // Versioned manifest modules
@@ -117,17 +113,11 @@ pub mod schemas {
         pub use metric::DbtMetric;
         pub use operation::DbtOperation;
         pub use saved_query::{DbtSavedQuery, DbtSavedQueryAttr};
-        pub use selector::DbtSelector;
         pub use semantic_model::DbtSemanticModel;
         pub use v10::DbtManifestV10;
         pub use v11::DbtManifestV11;
         pub use v12::DbtManifestV12;
     }
-    pub mod dbt_cloud;
-    pub use dbt_cloud::{
-        CloudCredentials, DbtCloudConfig, DbtCloudContext, DbtCloudProject, DbtCloudProjectConfig,
-        DbtCloudState, ResolvedCloudConfig,
-    };
 
     pub mod semantic_layer {
         pub mod metric;
@@ -259,14 +249,12 @@ pub mod schemas {
         pub use model_properties::ModelFreshness;
         pub use model_properties::ModelProperties;
         pub use model_properties::ModelState;
+        pub use model_properties::SeedState;
         pub use model_properties::StatePreClone;
         pub use properties::GroupConfig;
         pub use properties::GroupProperties;
         pub use properties::MacrosProperties;
-        pub use properties::{
-            DbtPropertiesFile, DbtPropertiesFileValues, GetConfig, MinimalExperimentalEntryValue,
-            MinimalSchemaValue, MinimalTableValue, MinimalUnitTestValue,
-        };
+        pub use properties::{DbtPropertiesFile, GetConfig, MinimalSchemaValue, MinimalTableValue};
         pub use saved_queries_properties::SavedQueriesProperties;
         pub use seed_properties::SeedProperties;
         pub use snapshot_properties::SnapshotProperties;

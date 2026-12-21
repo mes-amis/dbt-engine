@@ -7,8 +7,10 @@ use std::{
     },
 };
 
+use dbt_adapter_core::AdapterType;
 use dbt_common::{
     FsResult,
+    io_args::multi_adapter_enabled,
     stats::NodeStatus,
     tracing::{
         layers::tui_layer::{TuiAggregatedTestGroup, TuiAllProcessingNodesGroup},
@@ -20,10 +22,11 @@ use dbt_common::{
 use dbt_schemas::schemas::InternalDbtNodeAttributes;
 use dbt_schemas::schemas::common::DbtMaterialization;
 use dbt_telemetry::{
-    ExecutionPhase, NodeCacheDetail, NodeCacheReason, NodeErrorType, NodeEvaluated, NodeOutcome,
-    NodeOutcomeDetail, NodeProcessed, NodeSkipReason, NodeSkipUpstreamDetail, NodeType,
-    PhaseExecuted, TestEvaluationDetail, TestOutcome, set_node_warning_outcome_no_warnings,
-    set_node_warning_outcome_warned, update_dbt_core_event_code_for_node_processed_end,
+    ExecutionPhase, NodeCacheDetail, NodeCacheReason, NodeCancelReason, NodeErrorType,
+    NodeEvaluated, NodeOutcome, NodeOutcomeDetail, NodeProcessed, NodeSkipReason,
+    NodeSkipUpstreamDetail, NodeType, PhaseExecuted, TestEvaluationDetail, TestOutcome,
+    set_node_warning_outcome_no_warnings, set_node_warning_outcome_warned,
+    update_dbt_core_event_code_for_node_processed_end,
 };
 use dbt_tracing::StaticName as _;
 use petgraph::graph::DiGraph;
@@ -104,6 +107,9 @@ pub fn update_node_outcome_from_skip_reason(ev: &mut NodeEvaluated, skip_reason:
     match skip_reason {
         SkipReason::FailedPhase => {
             ev.set_node_skip_reason(NodeSkipReason::PhaseSkipped);
+        }
+        SkipReason::FailFast => {
+            ev.set_node_skip_reason(NodeSkipReason::FailFast);
         }
         SkipReason::FailedUpstream(upstream_id) => {
             ev.set_node_skip_reason(NodeSkipReason::Upstream);
@@ -222,6 +228,10 @@ pub fn task_span_on_close(task_span: &tracing::Span, result: &FsResult<NodeStatu
         if let Some(ev) = attrs.downcast_mut::<NodeEvaluated>() {
             match result {
                 Ok(ns) => update_node_outcome_from_legacy_status(ev, ns.clone()),
+                Err(e) if e.code.is_cancellation() => {
+                    ev.set_node_outcome(NodeOutcome::Canceled);
+                    ev.set_node_cancel_reason(NodeCancelReason::UserCancelled);
+                }
                 Err(_) => {
                     ev.set_node_outcome(NodeOutcome::Error);
                     ev.set_node_error_type(NodeErrorType::Internal);
@@ -405,7 +415,7 @@ fn update_node_processed_from_node_evaluated(sum_ev: &mut NodeProcessed, phase_e
     // the previous outcome recorded for this node in NodeProcessed.
     let update_previous = match phase_ev.node_outcome() {
         NodeOutcome::Skipped => match phase_ev.node_skip_reason() {
-            NodeSkipReason::Upstream => true,
+            NodeSkipReason::Upstream | NodeSkipReason::FailFast => true,
             NodeSkipReason::Cached => true,
             NodeSkipReason::NoOp => true,
             // If we skipped the phase, or skipped because the phase is disabled,
@@ -644,6 +654,7 @@ fn create_node_processed_builder_fn(
     in_selection: bool,
     index_allocator: Arc<NodeIndexAllocator>,
     takes_index: bool,
+    on_default_adapter: Option<bool>,
 ) -> impl FnOnce() -> ParentSpanBuilder<FsResult<NodeStatus>, SkipReason> {
     let node_processed_finished_counter = Arc::new(AtomicU8::new(0));
     let node_processed_finished_counter_clone = node_processed_finished_counter.clone();
@@ -655,6 +666,7 @@ fn create_node_processed_builder_fn(
             out_dir.as_path(),
             in_selection,
         );
+        event.on_default_adapter = on_default_adapter;
 
         // Claimed here, rather than at registration, so the number reflects the order nodes
         // start processing instead of the order they happen to sit in the schedule.
@@ -775,6 +787,7 @@ pub fn populate_span_manager(
     in_dir: &Path,
     out_dir: &Path,
     selected_nodes: &BTreeSet<String>,
+    default_adapter: AdapterType,
 ) -> FsResult<()> {
     let node_counts = calculate_node_counts(schedule);
 
@@ -842,6 +855,9 @@ pub fn populate_span_manager(
                     index_allocator.add_node();
                 }
 
+                let on_default_adapter =
+                    multi_adapter_enabled().then(|| node.node_adapter() == default_adapter);
+
                 // Members of an aggregated group hang off their group span; every other
                 // node hangs off TuiAllProcessingNodesGroup directly.
                 let parent_span_key = match node_id_to_group.get(&unique_id) {
@@ -864,6 +880,7 @@ pub fn populate_span_manager(
                         in_selection,
                         index_allocator.clone(),
                         takes_index,
+                        on_default_adapter,
                     )),
                 )?;
             }
@@ -924,6 +941,7 @@ mod tests {
             Some(37),
             Some(13),
             "checksum".to_string(),
+            Default::default(),
         )
     }
 
