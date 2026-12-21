@@ -1859,8 +1859,8 @@ mod tests {
     fn table_listing_queries_information_schema_without_get_objects() {
         use crate::cache::RelationCache;
         use crate::config::AdapterConfig;
-        use crate::engine::{AdbcEngine, CloudProjectIds};
         use crate::engine::query_comment::QueryCommentConfig;
+        use crate::engine::{AdbcEngine, CloudProjectIds};
         use crate::sql_types::DefaultTypeOps;
         use adbc_core::PartitionedResult;
         use adbc_core::error::Result;
