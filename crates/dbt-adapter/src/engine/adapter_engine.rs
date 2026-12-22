@@ -14,6 +14,7 @@ use dbt_adapter_engine::clickhouse::ClickHouseCapabilities;
 use dbt_adapter_engine::concat_batches::concat_batches_safely;
 use dbt_adapter_engine::databricks::query_tags::QueryTags;
 use dbt_adapter_engine::record_batch::RecordBatchExt;
+use dbt_adapter_engine::redact::redact_row_values;
 use dbt_adapter_engine::sidecar_client::SidecarClient;
 use dbt_adbc::bigquery::QUERY_LABELS;
 use dbt_adbc::{Backend, Connection, QueryCtx, Statement};
@@ -646,6 +647,7 @@ pub(crate) fn adbc_execute_with_options(
                 // cancellation.
                 Cancellable::Error(_) if token.is_cancelled() => (cancelled(), None, None),
                 Cancellable::Error(e) => {
+                    let e = redact_row_values(adapter_type, e);
                     let error_message = Some(format!("{:?}: {}", e.status, e.message));
                     let vendor_code = Some(e.vendor_code);
                     let adapter_error = adbc_error_to_adapter_error(e);

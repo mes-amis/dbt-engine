@@ -14,6 +14,17 @@ is changed. Missing datasets and permission failures still propagate through
 the existing query/error handling. Dataset existence checks are a separate
 path and remain unchanged (upstream issue 16297).
 
+BigQuery errors can quote row values (`Bad int64 value: <value>`), and dbt
+copies them to the console, `dbt.log`, `run_results.json` and telemetry.
+`crates/dbt-adapter-engine/src/redact` removes that text from every failed
+BigQuery statement before it is recorded. It keeps messages known to be about
+the SQL or schema, and redacts everything it doesn't recognise. The error still
+has its type, its position when BigQuery gives one, and the link to the job,
+which shows the full message to people with access. When syncing, keep the
+`redact_row_values` calls in `adapter_engine.rs` and `run_adhoc.rs`, and check
+that a new BigQuery driver version still formats errors as `redact/bigquery.rs`
+documents.
+
 Run the manually dispatched **Mon Ami dbt wheels** workflow on the desired
 commit. It runs focused Rust tests, builds CPython 3.10+ ABI3 wheels for
 macOS ARM64 and Linux x86_64/ARM64, and smoke-tests installation. Release
