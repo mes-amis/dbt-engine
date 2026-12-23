@@ -4,7 +4,8 @@ use std::sync::Arc;
 use adbc_core::options::OptionStatement;
 use arrow::array::RecordBatch;
 use arrow_schema::{Schema, SchemaRef};
-use dbt_adapter::Adapter;
+use dbt_adapter::{Adapter, AdapterType};
+use dbt_adapter_engine::redact::redact_row_values;
 use dbt_adbc::Connection;
 use dbt_common::hashing::code_hash;
 use dbt_common::tracing::span_info::record_current_span_status_from_attrs;
@@ -197,6 +198,7 @@ fn run_remote_adhoc_blocking(
         let reader = match stmt.execute() {
             Ok(r) => r,
             Err(e) => {
+                let e = redact_row_values(adapter.adapter_type(), e);
                 record_current_span_status_from_attrs(|attrs| {
                     if let Some(attrs) = attrs.downcast_mut::<QueryExecuted>() {
                         attrs.dbt_core_event_code = "E017".to_string();
@@ -244,7 +246,16 @@ fn run_remote_adhoc_blocking(
         );
     }
 
-    let records: Vec<RecordBatch> = reader.by_ref().collect::<Result<_, _>>()?;
+    let records: Vec<RecordBatch> =
+        reader
+            .by_ref()
+            .collect::<Result<_, _>>()
+            .map_err(|e| match adapter.adapter_type() {
+                AdapterType::Bigquery => {
+                    from_adbc_error(redact_row_values(AdapterType::Bigquery, e.into()))
+                }
+                _ => e.into(),
+            })?;
 
     // `reader` holds `stmt` borrowed; drop it before reading the statement's
     // `LAST_WARNINGS` option below, mirroring the sequencing

@@ -1027,10 +1027,18 @@ mod stmt_txn {
     /// SQL that makes [`ScriptedConnection`] fail with [`MISSING_SCHEMA_MESSAGE`].
     const RETRYABLE_SQL: &str = "select 'missing schema'";
 
+    /// What BigQuery reports for a row with a value that can't be cast.
+    const ROW_VALUE_MESSAGE: &str =
+        "[BigQuery] googleapi: Error 400: Bad int64 value: jane@example.com, invalidQuery";
+
+    /// SQL that makes [`ScriptedConnection`] fail with [`ROW_VALUE_MESSAGE`].
+    const BAD_CAST_SQL: &str = "select cast(email as int64) from t";
+
     fn failure_message(sql: &str) -> Option<&'static str> {
         match sql {
             FAILING_SQL => Some(TIMEOUT_MESSAGE),
             RETRYABLE_SQL => Some(MISSING_SCHEMA_MESSAGE),
+            BAD_CAST_SQL => Some(ROW_VALUE_MESSAGE),
             _ => None,
         }
     }
@@ -1484,6 +1492,18 @@ mod stmt_txn {
             elapsed < Duration::from_secs(1),
             "the error took {elapsed:?} to come back"
         );
+    }
+
+    #[test]
+    fn failed_bigquery_statement_does_not_return_row_values() {
+        let engine = engine_with(AdapterType::Bigquery, false, &[]);
+        let (result, _) = run_on(engine, BAD_CAST_SQL);
+
+        let err = result.expect_err("the statement should fail");
+        for text in [err.to_string(), format!("{err:?}")] {
+            assert!(!text.contains("jane@example.com"), "{text}");
+            assert!(text.contains("Bad int64 value"), "{text}");
+        }
     }
 
     #[test]
