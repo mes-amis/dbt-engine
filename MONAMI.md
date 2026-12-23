@@ -1,7 +1,7 @@
 # Mon Ami dbt engine fork
 
 Base: dbt-labs/dbt main (`cceafabd0`).
-Python wheel version: `2.0.11+monami.2`. The engine reports `dbt-oss 2.0.11`.
+Python wheel version: `2.0.11+monami.3`. The engine reports `dbt-oss 2.0.11`.
 
 BigQuery relation discovery now uses the existing target-qualified
 `INFORMATION_SCHEMA.TABLES` query directly. The released driver's
